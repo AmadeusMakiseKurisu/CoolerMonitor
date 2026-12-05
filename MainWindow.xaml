@@ -1928,7 +1928,7 @@
                                                 </StackPanel>
                                             </Grid>
 
-                                            <TextBlock Text="阶梯：20% → 100%，每 10% 一档（9 档）；环境底噪在 0% 停扇后测 4 秒。"
+                                            <TextBlock Text="阶梯：10% → 100%，每 10% 一档（10 档）；环境底噪在 0% 停扇后测 4 秒。每采完一档立即绘入右侧曲线。"
                                                        FontSize="10.5"
                                                        Foreground="{DynamicResource TextMutedBrush}"
                                                        TextWrapping="Wrap"

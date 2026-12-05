@@ -107,13 +107,14 @@ public partial class MainWindow : Window
     private readonly NoiseCalibrationService _noiseService = new();
     private readonly ObservableCollection<MicrophoneDeviceInfo> _microphones = new();
     private NoiseCalibrationProfile? _noiseProfile;
+    private NoiseCalibrationProfile? _noiseLiveProfile;
     private CancellationTokenSource? _noiseCts;
     private bool _noiseCalibrationRunning;
     private bool _noiseUiLoading = true;
     private int _noiseSettleSeconds = 6;
     private int _noiseSampleSeconds = 3;
 
-    private static readonly int[] NoiseStepDuties = [20, 30, 40, 50, 60, 70, 80, 90, 100];
+    private static readonly int[] NoiseStepDuties = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 
     public string AppVersionText => AppInfo.DisplayVersion;
 
@@ -3370,6 +3371,9 @@ public partial class MainWindow : Window
         double ambientRms = 0;
         double ambientDbfs = 0;
 
+        // 一开始就切到实时视图；底噪未测出前传 NaN，界面显示“环境底噪未测”
+        ShowNoiseLiveProfile(microphone, points, double.NaN, 0);
+
         try
         {
             NoiseProgressText.Text = "切换到手动模式并停扇...";
@@ -3411,6 +3415,7 @@ public partial class MainWindow : Window
 
             ambientRms = ambient.Rms;
             ambientDbfs = ambient.Dbfs;
+            ShowNoiseLiveProfile(microphone, points, ambientDbfs, ambientRms);
             NoiseProgressBar.Value = 5;
             AppendLog(LogLevel.Info,
                 string.Create(CultureInfo.InvariantCulture,
@@ -3459,6 +3464,7 @@ public partial class MainWindow : Window
                     FanCurve.DutyToRpm(duty),
                     measured.Dbfs,
                     relative));
+                ShowNoiseLiveProfile(microphone, points, ambientDbfs, ambientRms);
             }
 
             var profile = new NoiseCalibrationProfile
@@ -3516,6 +3522,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            _noiseLiveProfile = null;
             await RestoreNoiseDeviceAsync(restore, "噪音校准结束");
             EndNoiseOperation();
         }
@@ -3588,6 +3595,26 @@ public partial class MainWindow : Window
         NoiseCancelButton.IsEnabled = busy;
     }
 
+    /// <summary>校准中每采完一档就用已采的点生成一份实时曲线快照，立即画到图上，不等全部完成。</summary>
+    private void ShowNoiseLiveProfile(
+        MicrophoneDeviceInfo microphone,
+        List<NoiseSamplePoint> points,
+        double ambientDbfs,
+        double ambientRms)
+    {
+        // 每次都是新对象：图表和列表只在引用变化时刷新
+        _noiseLiveProfile = new NoiseCalibrationProfile
+        {
+            MicrophoneId = microphone.Id,
+            MicrophoneName = microphone.Name,
+            AmbientDbfs = ambientDbfs,
+            AmbientRms = ambientRms,
+            SampleDurationMs = _noiseSampleSeconds * 1000,
+            Points = [.. points]
+        };
+        UpdateNoiseUi();
+    }
+
     private async Task RestoreNoiseDeviceAsync(RestoreMode? restore, string reason)
     {
         if (restore is null)
@@ -3646,18 +3673,32 @@ public partial class MainWindow : Window
         }
 
         bool usable = _noiseProfile is { IsUsable: true };
-        NoiseStateText.Text = usable ? "已校准" : "未校准";
-        NoiseStateText.Foreground = usable
-            ? new SolidColorBrush(Color.FromRgb(52, 211, 153))
-            : (Brush)FindResource("TextMutedBrush");
+        NoiseCalibrationProfile? live = _noiseLiveProfile;
+        NoiseStateText.Text = live is not null ? "校准中" : usable ? "已校准" : "未校准";
+        NoiseStateText.Foreground = live is not null
+            ? (Brush)FindResource("AccentBrush")
+            : usable
+                ? new SolidColorBrush(Color.FromRgb(52, 211, 153))
+                : (Brush)FindResource("TextMutedBrush");
 
-        NoiseProfileChart.Profile = _noiseProfile;
+        NoiseProfileChart.IsLive = live is not null;
+        NoiseProfileChart.Profile = live ?? _noiseProfile;
         CurveEditor.NoiseProfile = _noiseProfile;
-        NoisePointsList.ItemsSource = _noiseProfile?.Points;
-        NoiseEmptyText.Visibility = usable ? Visibility.Collapsed : Visibility.Visible;
+        NoisePointsList.ItemsSource = live?.Points ?? _noiseProfile?.Points;
+        NoiseEmptyText.Visibility = usable || live is not null ? Visibility.Collapsed : Visibility.Visible;
         NoiseClearButton.IsEnabled = !_noiseCalibrationRunning && _noiseProfile is not null;
 
-        if (_noiseProfile is { IsUsable: true } profile)
+        if (live is not null)
+        {
+            string microphoneName = string.IsNullOrWhiteSpace(live.MicrophoneName)
+                ? "麦克风"
+                : live.MicrophoneName;
+            NoiseSummaryText.Text = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{microphoneName} · 校准中：已采样 {live.Points.Count}/{NoiseStepDuties.Length} 档 · {live.AmbientText} · {live.SampleDurationMs / 1000.0:0.#} 秒/档");
+            NoiseKneeText.Text = "静音拐点：校准完成后计算";
+        }
+        else if (_noiseProfile is { IsUsable: true } profile)
         {
             string microphoneName = string.IsNullOrWhiteSpace(profile.MicrophoneName)
                 ? "麦克风"

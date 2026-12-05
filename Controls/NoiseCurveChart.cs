@@ -41,6 +41,13 @@ public sealed class NoiseCurveChart : FrameworkElement
         typeof(NoiseCurveChart),
         new FrameworkPropertyMetadata(new SolidColorBrush(Color.FromRgb(245, 158, 11)), FrameworkPropertyMetadataOptions.AffectsRender));
 
+    /// <summary>校准进行中：有几档就画几档并连线，不画拐点，也不要求曲线已“可用”。</summary>
+    public static readonly DependencyProperty IsLiveProperty = DependencyProperty.Register(
+        nameof(IsLive),
+        typeof(bool),
+        typeof(NoiseCurveChart),
+        new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender));
+
     private const double PadLeft = 44;
     private const double PadRight = 16;
     private const double PadTop = 20;
@@ -74,6 +81,12 @@ public sealed class NoiseCurveChart : FrameworkElement
     {
         get => (Brush)GetValue(KneeBrushProperty);
         set => SetValue(KneeBrushProperty, value);
+    }
+
+    public bool IsLive
+    {
+        get => (bool)GetValue(IsLiveProperty);
+        set => SetValue(IsLiveProperty, value);
     }
 
     protected override void OnRender(DrawingContext dc)
@@ -120,9 +133,14 @@ public sealed class NoiseCurveChart : FrameworkElement
             .OrderBy(p => p.Rpm)
             .ToList() ?? [];
 
-        if (profile is null || !profile.IsUsable || points.Count < 2)
+        bool hasData = IsLive ? points.Count >= 1 : profile is { IsUsable: true } && points.Count >= 2;
+        if (profile is null || !hasData)
         {
-            var hint = FormatText("尚无校准数据：先在左侧完成一次噪音采样", typeface, 10.5, textBrush);
+            var hint = FormatText(
+                IsLive ? "校准进行中：等待第一个采样点…" : "尚无校准数据：先在左侧完成一次噪音采样",
+                typeface,
+                10.5,
+                textBrush);
             dc.DrawText(hint, new Point(
                 Math.Max(4, (width - hint.Width) / 2),
                 Math.Max(4, (height - hint.Height) / 2)));
@@ -157,56 +175,61 @@ public sealed class NoiseCurveChart : FrameworkElement
             screen[i] = new Point(x, y);
         }
 
-        var fillGeometry = new StreamGeometry();
-        using (StreamGeometryContext ctx = fillGeometry.Open())
+        // 只有一个点时没有可连的线，只画点
+        if (screen.Length >= 2)
         {
-            ctx.BeginFigure(new Point(screen[0].X, plotBottom), true, true);
-            ctx.LineTo(screen[0], false, false);
-            for (int i = 1; i < screen.Length; i++)
+            var fillGeometry = new StreamGeometry();
+            using (StreamGeometryContext ctx = fillGeometry.Open())
             {
-                ctx.LineTo(screen[i], true, true);
+                ctx.BeginFigure(new Point(screen[0].X, plotBottom), true, true);
+                ctx.LineTo(screen[0], false, false);
+                for (int i = 1; i < screen.Length; i++)
+                {
+                    ctx.LineTo(screen[i], true, true);
+                }
+
+                ctx.LineTo(new Point(screen[^1].X, plotBottom), false, false);
             }
 
-            ctx.LineTo(new Point(screen[^1].X, plotBottom), false, false);
-        }
+            fillGeometry.Freeze();
 
-        fillGeometry.Freeze();
+            Color accent = AccentBrush is SolidColorBrush scb ? scb.Color : Color.FromRgb(0x66, 0xCC, 0xFF);
+            var areaBrush = new LinearGradientBrush(
+                Color.FromArgb(70, accent.R, accent.G, accent.B),
+                Color.FromArgb(4, accent.R, accent.G, accent.B),
+                new Point(0, 0),
+                new Point(0, 1));
+            areaBrush.Freeze();
+            dc.DrawGeometry(areaBrush, null, fillGeometry);
 
-        Color accent = AccentBrush is SolidColorBrush scb ? scb.Color : Color.FromRgb(0x66, 0xCC, 0xFF);
-        var areaBrush = new LinearGradientBrush(
-            Color.FromArgb(70, accent.R, accent.G, accent.B),
-            Color.FromArgb(4, accent.R, accent.G, accent.B),
-            new Point(0, 0),
-            new Point(0, 1));
-        areaBrush.Freeze();
-        dc.DrawGeometry(areaBrush, null, fillGeometry);
-
-        var lineGeometry = new StreamGeometry();
-        using (StreamGeometryContext ctx = lineGeometry.Open())
-        {
-            ctx.BeginFigure(screen[0], false, false);
-            for (int i = 1; i < screen.Length; i++)
+            var lineGeometry = new StreamGeometry();
+            using (StreamGeometryContext ctx = lineGeometry.Open())
             {
-                ctx.LineTo(screen[i], true, true);
+                ctx.BeginFigure(screen[0], false, false);
+                for (int i = 1; i < screen.Length; i++)
+                {
+                    ctx.LineTo(screen[i], true, true);
+                }
             }
-        }
 
-        lineGeometry.Freeze();
-        var linePen = new Pen(AccentBrush, 2.2)
-        {
-            StartLineCap = PenLineCap.Round,
-            EndLineCap = PenLineCap.Round,
-            LineJoin = PenLineJoin.Round
-        };
-        linePen.Freeze();
-        dc.DrawGeometry(null, linePen, lineGeometry);
+            lineGeometry.Freeze();
+            var linePen = new Pen(AccentBrush, 2.2)
+            {
+                StartLineCap = PenLineCap.Round,
+                EndLineCap = PenLineCap.Round,
+                LineJoin = PenLineJoin.Round
+            };
+            linePen.Freeze();
+            dc.DrawGeometry(null, linePen, lineGeometry);
+        }
 
         foreach (Point point in screen)
         {
             dc.DrawEllipse(AccentBrush, null, point, 3.4, 3.4);
         }
 
-        if (profile.QuietCeilingDuty is int ceiling)
+        // 拐点要等整条曲线采完才有意义
+        if (!IsLive && profile.QuietCeilingDuty is int ceiling)
         {
             int rpm = FanCurve.DutyToRpm(ceiling);
             double x = plotLeft + plotWidth * Math.Clamp(rpm, 0, FanSpec.MaxRpm) / (double)FanSpec.MaxRpm;
