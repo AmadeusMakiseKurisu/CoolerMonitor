@@ -103,6 +103,10 @@ public partial class MainWindow : Window
     private RestoreMode? _pendingRestoreMode;
     private string _pendingRestoreReason = string.Empty;
 
+    // 页面右上角按钮的操作结果提示（几秒后自动隐藏）
+    private readonly DispatcherTimer _headerFeedbackTimer = new() { Interval = TimeSpan.FromSeconds(4) };
+    private Border? _headerFeedbackHost;
+
     // 噪音校准（本机 WASAPI 采集；结果只存 noise-calibration.json，不进入固件）
     private readonly NoiseCalibrationService _noiseService = new();
     private readonly ObservableCollection<MicrophoneDeviceInfo> _microphones = new();
@@ -163,6 +167,14 @@ public partial class MainWindow : Window
         {
             _slotsSyncTimer.Stop();
             await FlushAutoSyncSlotsAsync();
+        };
+        _headerFeedbackTimer.Tick += (_, _) =>
+        {
+            _headerFeedbackTimer.Stop();
+            if (_headerFeedbackHost is not null)
+            {
+                _headerFeedbackHost.Visibility = Visibility.Collapsed;
+            }
         };
 
         _startupExePath = ScheduledTaskHelper.GetCurrentExePath();
@@ -3975,9 +3987,35 @@ public partial class MainWindow : Window
         _ = EvaluateScheduleAsync();
     }
 
-    private void ScheduleApplyNow_Click(object sender, RoutedEventArgs e)
+    /// <summary>一次时间表评估的结果；供“应用当前时段”在按钮旁给出反馈。</summary>
+    private enum ScheduleApplyResult
     {
-        _ = EvaluateScheduleAsync(force: true);
+        Applied,
+        NoActivePeriod,
+        DeviceNotReady,
+        Busy,
+        Failed
+    }
+
+    private async void ScheduleApplyNow_Click(object sender, RoutedEventArgs e)
+    {
+        ScheduleApplyResult result = await EvaluateScheduleAsync(force: true);
+
+        // 定时评估是静默的；手动点击必须说清楚做了什么、为什么没做
+        if (result == ScheduleApplyResult.NoActivePeriod)
+        {
+            AppendLog(LogLevel.Info, "手动应用当前时段：当前没有生效中的时段，无需下发");
+        }
+
+        (string message, bool ok) = result switch
+        {
+            ScheduleApplyResult.Applied => ("已重新下发当前时段", true),
+            ScheduleApplyResult.NoActivePeriod => ("当前没有生效中的时段", false),
+            ScheduleApplyResult.DeviceNotReady => ("设备未连接，已记为待应用", false),
+            ScheduleApplyResult.Busy => ("正在执行其他操作，稍后重试", false),
+            _ => ("应用失败，详见日志", false)
+        };
+        ShowHeaderFeedback(ScheduleHeaderFeedback, ScheduleHeaderFeedbackText, message, ok);
     }
 
     private async Task TryApplyPendingScheduleAsync()
@@ -3995,11 +4033,11 @@ public partial class MainWindow : Window
         await EvaluateScheduleAsync(force: true);
     }
 
-    private async Task EvaluateScheduleAsync(bool force = false)
+    private async Task<ScheduleApplyResult> EvaluateScheduleAsync(bool force = false)
     {
         if (_scheduleApplying || _noiseCalibrationRunning)
         {
-            return;
+            return ScheduleApplyResult.Busy;
         }
 
         _scheduleApplying = true;
@@ -4031,13 +4069,13 @@ public partial class MainWindow : Window
 
                 UpdateScheduleUi();
                 UpdateSmartUi();
-                return;
+                return ScheduleApplyResult.NoActivePeriod;
             }
 
             if (!force && string.Equals(active.Key, _appliedScheduleKey, StringComparison.Ordinal))
             {
                 UpdateScheduleUi();
-                return;
+                return ScheduleApplyResult.Applied;
             }
 
             if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
@@ -4052,14 +4090,17 @@ public partial class MainWindow : Window
                 }
 
                 UpdateScheduleUi();
-                return;
+                return ScheduleApplyResult.DeviceNotReady;
             }
 
-            await ApplyScheduleOccurrenceAsync(active);
+            return await ApplyScheduleOccurrenceAsync(active)
+                ? ScheduleApplyResult.Applied
+                : ScheduleApplyResult.Failed;
         }
         catch (Exception ex)
         {
             AppendLog(LogLevel.Warning, $"时间表执行异常已隔离: {ex.Message}");
+            return ScheduleApplyResult.Failed;
         }
         finally
         {
@@ -4067,13 +4108,14 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task ApplyScheduleOccurrenceAsync(ScheduleOccurrence occurrence)
+    /// <summary>下发一个时段的目标；返回是否已成功应用（失败原因已写入日志）。</summary>
+    private async Task<bool> ApplyScheduleOccurrenceAsync(ScheduleOccurrence occurrence)
     {
         ScheduleEntry entry = occurrence.Entry;
         if (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number))
         {
             AppendLog(LogLevel.Warning, $"时间表目标无效：{entry.Target}");
-            return;
+            return false;
         }
 
         if (_restoreMode is null)
@@ -4088,7 +4130,7 @@ public partial class MainWindow : Window
             if (number < 1 || number > _library.Slots.Count)
             {
                 AppendLog(LogLevel.Warning, $"时间表目标槽位 {number} 不存在，已跳过");
-                return;
+                return false;
             }
 
             _smartBaseSlot = number;
@@ -4101,7 +4143,7 @@ public partial class MainWindow : Window
             if (gear is null)
             {
                 AppendLog(LogLevel.Warning, $"时间表目标挡位 {number} 不存在，已跳过");
-                return;
+                return false;
             }
 
             bool modeOk = await _serialClient.SendCommandAsync("#MODE M");
@@ -4115,7 +4157,7 @@ public partial class MainWindow : Window
             _pendingScheduleEntry = entry;
             AppendLog(LogLevel.Warning, $"时间表下发失败：{applied}，已记为待应用");
             UpdateScheduleUi();
-            return;
+            return false;
         }
 
         _appliedScheduleKey = occurrence.Key;
@@ -4132,6 +4174,8 @@ public partial class MainWindow : Window
             _smartEngine.ResetRamp();
             await ApplySmartControlAsync(GetCurveTemperature(), CancellationToken.None);
         }
+
+        return true;
     }
 
     private RestoreMode? CaptureRestoreMode()
@@ -4426,14 +4470,28 @@ public partial class MainWindow : Window
         }
     }
 
-    private void CurveSyncButton_Click(object sender, RoutedEventArgs e)
+    private async void CurveSyncButton_Click(object sender, RoutedEventArgs e)
     {
-        _ = SendSlotsAsync("曲线页手动同步");
+        bool ready = _isEnhanced && _serialClient.State == ConnectionState.Connected;
+        bool ok = await SendSlotsAsync("曲线页手动同步");
+        ShowHeaderFeedback(
+            CurveHeaderFeedback,
+            CurveHeaderFeedbackText,
+            !ready ? "设备未连接，无法同步" : ok ? "已同步到设备" : "同步失败，详见日志",
+            ok);
     }
 
     private void CurveImportButton_Click(object sender, RoutedEventArgs e)
     {
-        ImportFromDeviceButton_Click(sender, e);
+        bool wasConsistent = LibraryMatchesDevice();
+        int imported = ImportSlotsFromDevice();
+        ShowHeaderFeedback(
+            CurveHeaderFeedback,
+            CurveHeaderFeedbackText,
+            imported < 0
+                ? "设备未就绪，无法导入"
+                : wasConsistent ? "已导入：与本地一致" : $"已从设备导入 {imported} 个槽位",
+            imported >= 0);
     }
 
     private void EditCurveButton_Click(object sender, RoutedEventArgs e)
@@ -4536,6 +4594,7 @@ public partial class MainWindow : Window
         {
             UpdateCurveStatus("设备未连接，槽位仅保存在本地");
             UpdateCurveSyncHint();
+            AppendLog(LogLevel.Warning, $"槽位表未下发（{reason}）：设备未连接");
             return false;
         }
 
@@ -4561,16 +4620,28 @@ public partial class MainWindow : Window
 
     private void ImportFromDeviceButton_Click(object sender, RoutedEventArgs e)
     {
+        ImportSlotsFromDevice();
+    }
+
+    /// <summary>把设备当前槽位表读回本地曲线库；返回导入的槽位数，设备状态未就绪时返回 -1。</summary>
+    private int ImportSlotsFromDevice()
+    {
         if (_deviceState is null)
         {
-            return;
+            AppendLog(LogLevel.Warning, "从设备导入已跳过：尚未收到设备状态");
+            return -1;
         }
 
         var usedNames = new HashSet<string>(_library.Profiles.Select(p => p.Name), StringComparer.OrdinalIgnoreCase);
         var imported = new List<SlotAssignment>();
-        foreach (CoolerSlotState slot in _deviceState.Slots)
+        for (int i = 0; i < _deviceState.Slots.Count; i++)
         {
-            CurveProfile? profile = _library.Profiles.FirstOrDefault(p => FanCurve.AreEqual(p.Points, slot.Points));
+            CoolerSlotState slot = _deviceState.Slots[i];
+
+            // 多条曲线点完全相同时，优先保留该槽位现在绑定的那条；
+            // 否则导入会把槽位悄悄改绑到另一条点相同的曲线上。
+            CurveProfile? profile = FindCurrentSlotProfile(slot, i) ??
+                                    _library.Profiles.FirstOrDefault(p => FanCurve.AreEqual(p.Points, slot.Points));
             if (profile is null)
             {
                 string name = CurveLibrary.MakeUniqueProfileName("IMP", usedNames);
@@ -4610,6 +4681,22 @@ public partial class MainWindow : Window
         UpdateCurvePageLive();
         UpdateCurveStatus("已从设备导入槽位");
         AppendLog(LogLevel.Info, "已从设备导入槽位表到本地曲线库");
+        return imported.Count;
+    }
+
+    /// <summary>设备槽位在本地当前绑定的曲线（按槽位名，退而按序号）；点不一致时视为没有。</summary>
+    private CurveProfile? FindCurrentSlotProfile(CoolerSlotState slot, int index)
+    {
+        SlotAssignment? current = _library.Slots.FirstOrDefault(s =>
+            string.Equals(s.Name, slot.Name, StringComparison.Ordinal));
+        current ??= index < _library.Slots.Count ? _library.Slots[index] : null;
+        if (current is null)
+        {
+            return null;
+        }
+
+        CurveProfile? profile = _library.GetProfile(current.ProfileId);
+        return profile is not null && FanCurve.AreEqual(profile.Points, slot.Points) ? profile : null;
     }
 
     private async Task SendDutyAsync()
@@ -5058,6 +5145,81 @@ public partial class MainWindow : Window
         {
             Left = workArea.Left;
         }
+    }
+
+    /// <summary>
+    /// 页面级 ScrollViewer 的滚轮接管。内层的 ListBox / 下拉框 / 文本框自带 ScrollViewer，
+    /// 即使自己滚不动也会把滚轮事件标记为已处理，页面就收不到。这里在隧道阶段先判断：
+    /// 鼠标下方没有能朝该方向滚动的内层 ScrollViewer 时，由页面滚动并截断事件。
+    /// </summary>
+    private void PageScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Handled ||
+            sender is not ScrollViewer page ||
+            page.ScrollableHeight <= 0 ||
+            !CanScrollToward(page, e.Delta))
+        {
+            return;
+        }
+
+        ScrollViewer? inner = FindNearestScrollViewer(e.OriginalSource as DependencyObject, page);
+        if (inner is not null && inner != page && CanScrollToward(inner, e.Delta))
+        {
+            // 内层自己能滚，保持默认行为
+            return;
+        }
+
+        e.Handled = true;
+        page.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
+        {
+            RoutedEvent = UIElement.MouseWheelEvent,
+            Source = page
+        });
+    }
+
+    /// <summary>滚轮向下（delta &lt; 0）/ 向上（delta &gt; 0）时是否还有可滚的余量。</summary>
+    private static bool CanScrollToward(ScrollViewer viewer, double delta)
+    {
+        return delta < 0
+            ? viewer.VerticalOffset < viewer.ScrollableHeight - 0.5
+            : viewer.VerticalOffset > 0.5;
+    }
+
+    /// <summary>从事件源向上找最近的 ScrollViewer；先遇到 stop 或到顶则视为没有。</summary>
+    private static ScrollViewer? FindNearestScrollViewer(DependencyObject? source, DependencyObject stop)
+    {
+        for (DependencyObject? node = source; node is not null && node != stop; node = GetParentNode(node))
+        {
+            if (node is ScrollViewer viewer)
+            {
+                return viewer;
+            }
+        }
+
+        return null;
+    }
+
+    private static DependencyObject? GetParentNode(DependencyObject node) =>
+        node is Visual visual ? VisualTreeHelper.GetParent(visual) : LogicalTreeHelper.GetParent(node);
+
+    /// <summary>在页面右上角的按钮旁短暂显示一次操作结果，几秒后自动隐藏；同一时刻只保留一个。</summary>
+    private void ShowHeaderFeedback(Border host, TextBlock text, string message, bool ok)
+    {
+        Color tone = ok ? Color.FromRgb(52, 211, 153) : Color.FromRgb(245, 158, 11);
+        text.Text = message;
+        text.Foreground = new SolidColorBrush(tone);
+        host.Background = new SolidColorBrush(Color.FromArgb(26, tone.R, tone.G, tone.B));
+        host.BorderBrush = new SolidColorBrush(Color.FromArgb(64, tone.R, tone.G, tone.B));
+        host.Visibility = Visibility.Visible;
+
+        if (_headerFeedbackHost is not null && !ReferenceEquals(_headerFeedbackHost, host))
+        {
+            _headerFeedbackHost.Visibility = Visibility.Collapsed;
+        }
+
+        _headerFeedbackHost = host;
+        _headerFeedbackTimer.Stop();
+        _headerFeedbackTimer.Start();
     }
 
     // === UI 事件处理 ===

@@ -8,7 +8,7 @@ Windows WPF / .NET 9 散热器控制端：AIDA64 温度采集、蓝牙 SPP、5 �
 ..\README.md
 ```
 
-当前版本：`v3.0.1`，Git 分支 `main`，标签 `v3.0.1`。
+当前版本：`v3.0.2`，Git 分支 `main`，标签 `v3.0.2`。
 
 ## 快速构建
 
