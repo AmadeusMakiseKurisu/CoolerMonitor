@@ -1,0 +1,1308 @@
+using System.Globalization;
+using System.IO;
+using System.IO.Ports;
+using System.Text;
+using System.Text.RegularExpressions;
+using CoolerMonitor.Models;
+
+namespace CoolerMonitor.Transport;
+
+public sealed partial class CoolerSerialClient : IAsyncDisposable
+{
+    private static readonly int[] BackoffSeconds = [3, 5, 10, 15, 30];
+
+    [GeneratedRegex(@"Duty\s*Cycle\s*updated\s*to:\s*(\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex DutyCycleRegex();
+
+    private readonly SemaphoreSlim _ioLock = new(1, 1);
+    private readonly object _ackGate = new();
+    private readonly Dictionary<byte, TaskCompletionSource<bool>> _pendingAcks = new();
+    private SerialPort? _port;
+    private CancellationTokenSource? _sessionCts;
+    private CancellationTokenSource? _reconnectCts;
+    private CancellationTokenSource? _probeCts;
+    private CancellationTokenSource? _heartbeatCts;
+    private Task? _readLoopTask;
+    private Task? _reconnectTask;
+    private Task? _heartbeatTask;
+
+    private string? _targetPort;
+    private string? _targetMac;
+    private string? _targetLabel;
+    private bool _autoReconnect = true;
+    private bool _userDisconnected;
+    private int _reconnectAttempt;
+    private bool _seenState;
+    private bool _heartbeatEnabled;
+    private string? _lastStateSignature;
+
+    // Phase 1：二进制帧传输（payload 仍是现有 ASCII 行，便于兼容与渐进升级）
+    private const byte FrameSof1 = 0xA5;
+    private const byte FrameSof2 = 0x5A;
+    private const byte FrameVersion = 1;
+    private const byte FrameCmd = 1;
+    private const byte FrameState = 2;
+    private const byte FrameRpm = 3;
+    private const byte FrameAck = 4;
+    private const byte FrameNak = 5;
+    private const byte FrameErr = 6;
+    private volatile bool _binaryMode;
+    private byte _txFrameSeq;
+    private readonly StringBuilder _asciiLine = new();
+    private readonly byte[] _frameBuffer = new byte[520];
+    private int _frameState;
+    private int _frameLen;
+    private int _framePos;
+    private byte _frameType;
+    private byte _frameSeq;
+    private byte _frameCrcLo;
+    private ushort _frameCrc;
+
+    public ConnectionState State { get; private set; } = ConnectionState.Disconnected;
+    public string? ActivePortName => _port?.IsOpen == true ? _port.PortName : _targetPort;
+    public int? LastDutyCyclePercent { get; private set; }
+    public DateTime? LastFeedbackTime { get; private set; }
+    public DateTime? LastSendTime { get; private set; }
+    public bool IsEnhancedProtocol { get; private set; }
+    public CoolerDeviceState? LastDeviceState { get; private set; }
+
+    public event Action<ConnectionState, string>? StateChanged;
+    public event Action<int, DateTime>? DutyCycleUpdated;
+    public event Action<int, int>? RpmUpdated;
+    public event Action<CoolerDeviceState>? DeviceStateUpdated;
+    public event Action<bool>? EnhancedProtocolChanged;
+    public event Action<LogLevel, string>? LogEmitted;
+
+    public void SetAutoReconnect(bool enabled)
+    {
+        _autoReconnect = enabled;
+        if (!enabled)
+        {
+            CancelReconnectLoop();
+            if (State == ConnectionState.Reconnecting)
+            {
+                UpdateState(ConnectionState.Disconnected, "已停止自动重连");
+            }
+        }
+    }
+
+    public async Task ConnectAsync(string portName, string? bluetoothMac, string? displayLabel, bool autoReconnect)
+    {
+        _autoReconnect = autoReconnect;
+        _userDisconnected = false;
+        _targetPort = portName;
+        _targetMac = bluetoothMac;
+        _targetLabel = string.IsNullOrWhiteSpace(displayLabel) ? portName : displayLabel;
+
+        CancelReconnectLoop();
+        await ClosePortInternalAsync();
+
+        _reconnectAttempt = 0;
+        bool connected = await TryOpenOnceAsync(CancellationToken.None);
+        if (!connected && _autoReconnect && !_userDisconnected)
+        {
+            StartReconnectLoop();
+        }
+    }
+
+    public async Task DisconnectAsync()
+    {
+        _userDisconnected = true;
+        CancelReconnectLoop();
+        await ClosePortInternalAsync();
+        ResetEnhancedState();
+        LastDutyCyclePercent = null;
+        UpdateState(ConnectionState.Disconnected, "已手动断开连接");
+        EmitLog(LogLevel.Info, "已手动断开蓝牙串口连接");
+    }
+
+    public async Task<bool> SendTemperaturesAsync(float? cpuTemp, float? gpuTemp, bool sendZeroGpu, CancellationToken ct)
+    {
+        if (State != ConnectionState.Connected || _port is null)
+        {
+            return false;
+        }
+
+        if (!cpuTemp.HasValue && !gpuTemp.HasValue && !sendZeroGpu)
+        {
+            return false;
+        }
+
+        await _ioLock.WaitAsync(ct);
+        try
+        {
+            if (_port is null || !_port.IsOpen)
+            {
+                HandleLinkLost("串口连接已关闭");
+                return false;
+            }
+
+            if (cpuTemp.HasValue)
+            {
+                string cpuPayload = string.Create(CultureInfo.InvariantCulture, $"CPU{cpuTemp.Value:F1}");
+                await WriteProtocolPayloadAsync(cpuPayload, ct);
+            }
+
+            float? gpuToSend = gpuTemp ?? (sendZeroGpu ? 0.0f : null);
+            if (gpuToSend.HasValue)
+            {
+                if (cpuTemp.HasValue)
+                {
+                    // 给 ESP32 loop 留出短暂解析缓冲间隙，避免两条指令粘连
+                    await Task.Delay(45, ct);
+                }
+
+                string gpuPayload = string.Create(CultureInfo.InvariantCulture, $"GPU{gpuToSend.Value:F1}");
+                await WriteProtocolPayloadAsync(gpuPayload, ct);
+            }
+
+            LastSendTime = DateTime.Now;
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            HandleLinkLost($"发送失败 ({ex.Message})");
+            return false;
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    /// <summary>在已持有 _ioLock 的情况下写出；Binary 模式自动套 Phase 1 帧。</summary>
+    private async Task WriteProtocolPayloadAsync(string payload, CancellationToken ct)
+    {
+        if (_port is null || !_port.IsOpen)
+        {
+            throw new IOException("串口已关闭");
+        }
+
+        if (!_binaryMode)
+        {
+            _port.WriteLine(payload);
+            return;
+        }
+
+        byte seq = unchecked(_txFrameSeq++);
+        byte[] frame = BuildFrame(FrameCmd, Encoding.ASCII.GetBytes(payload), seq);
+        await _port.BaseStream.WriteAsync(frame.AsMemory(0, frame.Length), ct);
+        await _port.BaseStream.FlushAsync(ct);
+    }
+
+    private byte[] BuildFrame(byte type, byte[] payload, byte seq)
+    {
+        int len = payload.Length;
+        var frame = new byte[7 + len + 2];
+        frame[0] = FrameSof1;
+        frame[1] = FrameSof2;
+        frame[2] = FrameVersion;
+        frame[3] = type;
+        frame[4] = seq;
+        frame[5] = (byte)(len & 0xFF);
+        frame[6] = (byte)(len >> 8);
+        Buffer.BlockCopy(payload, 0, frame, 7, len);
+        ushort crc = Crc16(frame, 2, 5 + len);
+        frame[7 + len] = (byte)(crc & 0xFF);
+        frame[8 + len] = (byte)(crc >> 8);
+        return frame;
+    }
+
+    private static bool RequiresAck(string command)
+    {
+        return !command.StartsWith("#PING", StringComparison.OrdinalIgnoreCase) &&
+               !command.StartsWith("#GET", StringComparison.OrdinalIgnoreCase) &&
+               !command.StartsWith("#HELLO", StringComparison.OrdinalIgnoreCase) &&
+               !command.StartsWith("CPU", StringComparison.OrdinalIgnoreCase) &&
+               !command.StartsWith("GPU", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<bool> SendCommandFrameWithAckAsync(string command, CancellationToken ct)
+    {
+        byte[] payload = Encoding.ASCII.GetBytes(command);
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            byte seq = unchecked(_txFrameSeq++);
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_ackGate)
+            {
+                _pendingAcks[seq] = tcs;
+            }
+
+            try
+            {
+                byte[] frame = BuildFrame(FrameCmd, payload, seq);
+                await _port!.BaseStream.WriteAsync(frame.AsMemory(0, frame.Length), ct);
+                await _port.BaseStream.FlushAsync(ct);
+                bool acked = await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(500), ct);
+                return acked;
+            }
+            catch (TimeoutException)
+            {
+                // 重发下一个 seq
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            finally
+            {
+                lock (_ackGate)
+                {
+                    _pendingAcks.Remove(seq);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void CompleteAck(byte seq, bool ok)
+    {
+        lock (_ackGate)
+        {
+            if (_pendingAcks.Remove(seq, out TaskCompletionSource<bool>? tcs))
+            {
+                tcs.TrySetResult(ok);
+            }
+        }
+    }
+
+    private static ushort Crc16(byte[] data, int offset, int count)
+    {
+        ushort crc = 0xFFFF;
+        for (int i = 0; i < count; i++)
+        {
+            crc ^= (ushort)(data[offset + i] << 8);
+            for (int bit = 0; bit < 8; bit++)
+            {
+                crc = (crc & 0x8000) != 0
+                    ? (ushort)((crc << 1) ^ 0x1021)
+                    : (ushort)(crc << 1);
+            }
+        }
+
+        return crc;
+    }
+
+    private void ResetFrameParser()
+    {
+        _frameState = 0;
+        _frameLen = 0;
+        _framePos = 0;
+        _frameType = 0;
+        _frameSeq = 0;
+        _frameCrc = 0;
+    }
+
+    public async Task<bool> SendCommandAsync(string command, CancellationToken ct = default)
+    {
+        if (State != ConnectionState.Connected || _port is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            await _ioLock.WaitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (_port is null || !_port.IsOpen)
+            {
+                HandleLinkLost("串口连接已关闭");
+                return false;
+            }
+
+            if (_binaryMode && RequiresAck(command))
+            {
+                bool acked = await SendCommandFrameWithAckAsync(command, ct);
+                LastSendTime = DateTime.Now;
+                return acked;
+            }
+
+            await WriteProtocolPayloadAsync(command, ct);
+            LastSendTime = DateTime.Now;
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            HandleLinkLost($"发送失败 ({ex.Message})");
+            return false;
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public Task<bool> QueryStateAsync(CancellationToken ct = default) => SendCommandAsync("#GET", ct);
+
+    /// <summary>
+    /// 电脑端只在“已连接、未暂停、最近一次采样有有效温度”时发送心跳，
+    /// 用于避免 20 秒推送间隔时设备误判离线，同时保留 AIDA64 失效后的降速保护。
+    /// </summary>
+    public void SetHeartbeatEnabled(bool enabled)
+    {
+        _heartbeatEnabled = enabled;
+        if (!enabled)
+        {
+            CancelHeartbeat();
+            return;
+        }
+
+        if (_heartbeatTask is { IsCompleted: false })
+        {
+            return;
+        }
+
+        CancelHeartbeat();
+        _heartbeatCts = new CancellationTokenSource();
+        CancellationToken ct = _heartbeatCts.Token;
+        _heartbeatTask = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested && _heartbeatEnabled)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                if (!_heartbeatEnabled || State != ConnectionState.Connected)
+                {
+                    continue;
+                }
+
+                await SendCommandAsync("#PING", ct);
+            }
+        }, ct);
+    }
+
+    private async Task<bool> TryOpenOnceAsync(CancellationToken ct)
+    {
+        string? resolvedPort = _targetPort;
+
+        // 若记录了蓝牙 MAC，尝试重新解析最新 COM 号，防止系统重排 COM 口
+        if (!string.IsNullOrEmpty(_targetMac))
+        {
+            var ports = await BluetoothPortResolver.DiscoverPortsAsync(_targetMac, _targetPort);
+            var matched = ports.FirstOrDefault(p =>
+                !string.IsNullOrEmpty(p.BluetoothMac) &&
+                p.BluetoothMac.Equals(_targetMac, StringComparison.OrdinalIgnoreCase));
+
+            if (matched is not null)
+            {
+                resolvedPort = matched.PortName;
+                _targetPort = resolvedPort;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(resolvedPort))
+        {
+            UpdateState(ConnectionState.Disconnected, "未选择有效串口");
+            EmitLog(LogLevel.Warning, "未指定串口，跳过连接");
+            return false;
+        }
+
+        UpdateState(
+            _reconnectAttempt == 0 ? ConnectionState.Connecting : ConnectionState.Reconnecting,
+            $"正在连接 {_targetLabel}...");
+        EmitLog(LogLevel.Info, $"正在尝试连接 {_targetLabel} (115200 bps)...");
+
+        await _ioLock.WaitAsync(ct);
+        try
+        {
+            await ClosePortUnsafeAsync();
+
+            // SerialPort.Open() 在蓝牙 SPP 上会同步阻塞等待 RFCOMM 建链，必须在后台线程执行
+            SerialPort newPort = new(resolvedPort, 115200, Parity.None, 8, StopBits.One)
+            {
+                NewLine = "\n",
+                Encoding = Encoding.ASCII,
+                ReadTimeout = 1000,
+                WriteTimeout = 2000,
+                DtrEnable = false,
+                RtsEnable = false
+            };
+
+            try
+            {
+                await Task.Run(() => newPort.Open(), ct);
+            }
+            catch
+            {
+                newPort.Dispose();
+                throw;
+            }
+
+            _port = newPort;
+            _sessionCts = new CancellationTokenSource();
+            _reconnectAttempt = 0;
+
+            UpdateState(ConnectionState.Connected, $"已连接 {_targetLabel}");
+            EmitLog(LogLevel.Success, $"成功连接 {_targetLabel}");
+
+            _binaryMode = false;
+            _asciiLine.Clear();
+            ResetFrameParser();
+            _txFrameSeq = 0;
+            _readLoopTask = Task.Run(() => ReadLoop(newPort, _sessionCts.Token));
+
+            // Phase 1 握手：设备回 "#HELLO 2" 后切换到二进制帧；旧固件不应答则保持 ASCII。
+            // 重试几次，覆盖蓝牙建链后首包丢失/固件刚好在处理连接状态的窗口。
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(60);
+                    for (int attempt = 0; attempt < 3 && !_binaryMode; attempt++)
+                    {
+                        await SendCommandAsync("#HELLO", _sessionCts.Token);
+                        await Task.Delay(700, _sessionCts.Token);
+                    }
+
+                    // 设备可能已经切到二进制，但 #HELLO 2 的 ASCII 回复丢了；
+                    // 此时 ASCII 重试会被设备当作二进制帧忽略。补发一个二进制
+                    // CMD #HELLO，设备会再次回 ASCII #HELLO 2，从而恢复握手。
+                    for (int attempt = 0; attempt < 2 && !_binaryMode; attempt++)
+                    {
+                        await SendBinaryHelloProbeAsync(_sessionCts.Token);
+                        await Task.Delay(500, _sessionCts.Token);
+                    }
+                }
+                catch
+                {
+                    // ignore
+                }
+            });
+
+            StartEnhancedProbe();
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(400);
+                }
+                catch
+                {
+                    return;
+                }
+
+                await QueryStateAsync();
+            });
+
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            string friendlyReason = SimplifyBluetoothError(ex);
+            EmitLog(LogLevel.Warning, $"连接 {resolvedPort} 未成功: {friendlyReason}");
+            if (!_autoReconnect || _userDisconnected)
+            {
+                UpdateState(ConnectionState.Disconnected, $"连接失败: {friendlyReason}");
+            }
+            return false;
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    private void ReadLoop(SerialPort port, CancellationToken ct)
+    {
+        var buffer = new byte[1024];
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                int read = port.Read(buffer, 0, buffer.Length);
+                if (read <= 0)
+                {
+                    continue;
+                }
+
+                LastFeedbackTime = DateTime.Now;
+                for (int i = 0; i < read; i++)
+                {
+                    if (_binaryMode)
+                    {
+                        FeedBinary(buffer[i]);
+                    }
+                    else
+                    {
+                        FeedLine(buffer[i]);
+                    }
+                }
+            }
+            catch (TimeoutException)
+            {
+                // 正常读取超时，继续轮询并检查串口是否仍在系统中
+                if (!port.IsOpen)
+                {
+                    HandleLinkLost("蓝牙串口连接已断开");
+                    return;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
+            {
+                if (!ct.IsCancellationRequested)
+                {
+                    HandleLinkLost($"读取中断 ({SimplifyBluetoothError(ex)})");
+                }
+                return;
+            }
+        }
+    }
+
+    private async Task SendBinaryHelloProbeAsync(CancellationToken ct)
+    {
+        if (_port is not { IsOpen: true } port)
+        {
+            return;
+        }
+
+        try
+        {
+            await _ioLock.WaitAsync(ct);
+            try
+            {
+                byte seq = unchecked(_txFrameSeq++);
+                byte[] frame = BuildFrame(FrameCmd, Encoding.ASCII.GetBytes("#HELLO"), seq);
+                await port.BaseStream.WriteAsync(frame.AsMemory(0, frame.Length), ct);
+                await port.BaseStream.FlushAsync(ct);
+            }
+            finally
+            {
+                _ioLock.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 连接已取消
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // 握手探测失败时保持 ASCII 模式，由后续重连处理
+        }
+    }
+
+    private void FeedLine(byte b)
+    {
+        if (b == (byte)'\n')
+        {
+            string line = _asciiLine.ToString().Trim();
+            _asciiLine.Clear();
+            if (line.Length > 0)
+            {
+                HandleAsciiLine(line);
+            }
+        }
+        else if (b != (byte)'\r')
+        {
+            if (_asciiLine.Length < 1024)
+            {
+                _asciiLine.Append((char)b);
+            }
+            else
+            {
+                _asciiLine.Clear();
+            }
+        }
+    }
+
+    private void HandleAsciiLine(string line)
+    {
+        if (line.StartsWith("#HELLO", StringComparison.Ordinal))
+        {
+            _binaryMode = line.Contains('2');
+            EmitLog(
+                LogLevel.Info,
+                _binaryMode ? "设备支持 Phase 1 二进制帧" : "设备未确认二进制帧，继续使用 ASCII");
+            return;
+        }
+
+        if (line.StartsWith("#RPM ", StringComparison.Ordinal))
+        {
+            string[] parts = line[5..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 &&
+                int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int liveDuty) &&
+                int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int liveRpm))
+            {
+                liveDuty = Math.Clamp(liveDuty, 0, 100);
+                liveRpm = Math.Max(0, liveRpm);
+                LastDutyCyclePercent = liveDuty;
+                RpmUpdated?.Invoke(liveDuty, liveRpm);
+            }
+
+            return;
+        }
+
+        if (line.StartsWith("#STATE ", StringComparison.Ordinal))
+        {
+            HandleStateLine(line);
+            return;
+        }
+
+        if (line.StartsWith("#ERR", StringComparison.Ordinal))
+        {
+            string reason = line.Length > 4 ? line[4..].Trim() : string.Empty;
+            EmitLog(LogLevel.Warning, $"设备拒绝指令: {reason}");
+            return;
+        }
+
+        Match match = DutyCycleRegex().Match(line);
+        if (match.Success && int.TryParse(match.Groups[1].Value, out int duty))
+        {
+            duty = Math.Clamp(duty, 0, 100);
+            LastDutyCyclePercent = duty;
+            DutyCycleUpdated?.Invoke(duty, LastFeedbackTime ?? DateTime.Now);
+            EmitLog(LogLevel.Info, $"散热器反馈: 当前风速占空比 {duty}%");
+        }
+        else
+        {
+            EmitLog(LogLevel.Info, $"设备回传: {line}");
+        }
+    }
+
+    private void FeedBinary(byte b)
+    {
+        switch (_frameState)
+        {
+            case 0:
+                if (b == FrameSof1) _frameState = 1;
+                break;
+            case 1:
+                _frameState = b == FrameSof2 ? 2 : (b == FrameSof1 ? 1 : 0);
+                break;
+            case 2:
+                if (b != FrameVersion)
+                {
+                    ResetFrameParser();
+                    break;
+                }
+
+                _frameState = 3;
+                break;
+            case 3:
+                _frameType = b;
+                _frameState = 4;
+                break;
+            case 4:
+                _frameSeq = b;
+                _frameState = 5;
+                break;
+            case 5:
+                _frameLen = b;
+                _frameState = 6;
+                break;
+            case 6:
+                _frameLen |= b << 8;
+                _framePos = 0;
+                if (_frameLen > _frameBuffer.Length - 1)
+                {
+                    EmitLog(LogLevel.Warning, "二进制帧长度超限，已丢弃");
+                    ResetFrameParser();
+                }
+                else
+                {
+                    _frameState = _frameLen == 0 ? 8 : 7;
+                }
+
+                break;
+            case 7:
+                _frameBuffer[_framePos++] = b;
+                if (_framePos >= _frameLen)
+                {
+                    _frameState = 8;
+                }
+
+                break;
+            case 8:
+                _frameCrcLo = b;
+                _frameState = 9;
+                break;
+            case 9:
+                _frameCrc = (ushort)(_frameCrcLo | (b << 8));
+                if (_frameCrc != Crc16Payload())
+                {
+                    EmitLog(LogLevel.Warning, "二进制帧 CRC 校验失败，已丢弃");
+                    ResetFrameParser();
+                    break;
+                }
+
+                HandleFramePayload();
+                ResetFrameParser();
+                break;
+            default:
+                ResetFrameParser();
+                break;
+        }
+    }
+
+    private ushort Crc16Payload()
+    {
+        ushort crc = Crc16Update(0xFFFF, FrameVersion);
+        crc = Crc16Update(crc, _frameType);
+        crc = Crc16Update(crc, _frameSeq);
+        crc = Crc16Update(crc, (byte)(_frameLen & 0xFF));
+        crc = Crc16Update(crc, (byte)(_frameLen >> 8));
+        for (int i = 0; i < _frameLen; i++)
+        {
+            crc = Crc16Update(crc, _frameBuffer[i]);
+        }
+
+        return crc;
+    }
+
+    private static ushort Crc16Update(ushort crc, byte data)
+    {
+        crc ^= (ushort)(data << 8);
+        for (int bit = 0; bit < 8; bit++)
+        {
+            crc = (crc & 0x8000) != 0
+                ? (ushort)((crc << 1) ^ 0x1021)
+                : (ushort)(crc << 1);
+        }
+
+        return crc;
+    }
+
+    private void HandleFramePayload()
+    {
+        if (_frameType == FrameAck)
+        {
+            if (_frameLen >= 1)
+            {
+                CompleteAck(_frameBuffer[0], true);
+            }
+
+            return;
+        }
+
+        if (_frameType == FrameNak)
+        {
+            byte seq = _frameLen > 0 ? _frameBuffer[0] : (byte)0;
+            string reason = _frameLen > 1
+                ? Encoding.ASCII.GetString(_frameBuffer, 1, _frameLen - 1)
+                : string.Empty;
+            CompleteAck(seq, false);
+            EmitLog(LogLevel.Warning, $"设备 NAK seq={seq}: {reason}");
+            return;
+        }
+
+        string text = Encoding.ASCII.GetString(_frameBuffer, 0, _frameLen)
+            .TrimEnd('\r', '\n');
+        if (_frameType == FrameState || _frameType == FrameRpm)
+        {
+            HandleAsciiLine(text);
+        }
+        else if (_frameType == FrameErr)
+        {
+            HandleAsciiLine("#ERR " + text);
+        }
+    }
+
+    private void HandleStateLine(string line)
+    {
+        if (!TryParseState(line, out CoolerDeviceState? state) || state is null)
+        {
+            EmitLog(LogLevel.Warning, $"无法解析设备状态: {line}");
+            return;
+        }
+
+        bool firstState = !_seenState;
+        _seenState = true;
+        try
+        {
+            _probeCts?.Cancel();
+        }
+        catch
+        {
+            // ignore
+        }
+
+        if (!IsEnhancedProtocol || firstState)
+        {
+            IsEnhancedProtocol = true;
+            EnhancedProtocolChanged?.Invoke(true);
+        }
+
+        LastDeviceState = state;
+        LastDutyCyclePercent = state.Duty;
+
+        string signature = BuildStateSignature(state);
+        if (!string.Equals(signature, _lastStateSignature, StringComparison.Ordinal))
+        {
+            _lastStateSignature = signature;
+            string modeText = state.IsManual ? "手动" : $"模式 {state.SlotNumber}";
+            EmitLog(LogLevel.Info, $"设备状态: {modeText} / {state.SlotCount} 个自动槽位 / 当前 {state.Duty}%");
+        }
+
+        DeviceStateUpdated?.Invoke(state);
+    }
+
+    private static string BuildStateSignature(CoolerDeviceState state)
+    {
+        var sb = new StringBuilder();
+        sb.Append(state.IsManual ? "M" : state.SlotNumber.ToString(CultureInfo.InvariantCulture));
+        sb.Append('|');
+        sb.Append(state.SlotCount);
+        foreach (CoolerSlotState slot in state.Slots)
+        {
+            sb.Append('|');
+            sb.Append(slot.Name);
+            sb.Append(';');
+            sb.Append(FanCurve.ToProtocol(slot.Points));
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool TryParseState(string line, out CoolerDeviceState? state)
+    {
+        state = null;
+        const string prefix = "#STATE ";
+        if (!line.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string body = line[prefix.Length..].Trim();
+        foreach (string token in body.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = token.IndexOf('=');
+            if (eq <= 0)
+            {
+                continue;
+            }
+
+            map[token[..eq]] = token[(eq + 1)..];
+        }
+
+        if (!map.TryGetValue("duty", out string? dutyText) ||
+            !int.TryParse(dutyText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int duty) ||
+            duty is < 0 or > 100)
+        {
+            return false;
+        }
+
+        if (!map.TryGetValue("freq", out string? freqText) ||
+            !int.TryParse(freqText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int freq) ||
+            freq is < 400 or > 40000)
+        {
+            return false;
+        }
+
+        if (!map.TryGetValue("period", out string? periodText) ||
+            !int.TryParse(periodText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int period) ||
+            period is < 1 or > 60)
+        {
+            return false;
+        }
+
+        if (!map.TryGetValue("offduty", out string? offDutyText) ||
+            !int.TryParse(offDutyText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int offDuty) ||
+            offDuty is < 0 or > 100)
+        {
+            return false;
+        }
+
+        if (!map.TryGetValue("slots", out string? slotsText) ||
+            !TryParseSlots(slotsText, out List<CoolerSlotState>? slots, out int slotCount))
+        {
+            return false;
+        }
+
+        if (!map.TryGetValue("mode", out string? modeText))
+        {
+            return false;
+        }
+
+        bool isManual = modeText.Equals("M", StringComparison.OrdinalIgnoreCase);
+        int slotNumber = 0;
+        if (!isManual)
+        {
+            if (!int.TryParse(modeText, NumberStyles.Integer, CultureInfo.InvariantCulture, out slotNumber) ||
+                slotNumber < 1 ||
+                slotNumber > slotCount)
+            {
+                return false;
+            }
+        }
+
+        bool pcConnected = map.TryGetValue("pc", out string? pcText) && pcText == "1";
+
+        state = new CoolerDeviceState
+        {
+            IsManual = isManual,
+            SlotNumber = isManual ? 0 : slotNumber,
+            SlotCount = slotCount,
+            Slots = slots!,
+            Duty = duty,
+            FrequencyHz = freq,
+            PeriodSeconds = period,
+            OffDuty = offDuty,
+            PcConnected = pcConnected,
+            UpdatedAt = DateTime.Now
+        };
+        return true;
+    }
+
+    private static bool TryParseSlots(string text, out List<CoolerSlotState>? slots, out int count)
+    {
+        slots = null;
+        count = 0;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        string[] parts = text.Split('|');
+        if (parts.Length == 0 ||
+            !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out count) ||
+            count < 0 ||
+            count > NameRules.MaxSlots)
+        {
+            return false;
+        }
+
+        if (parts.Length - 1 != count)
+        {
+            return false;
+        }
+
+        var parsed = new List<CoolerSlotState>(count);
+        for (int i = 1; i < parts.Length; i++)
+        {
+            string segment = parts[i];
+            int semi = segment.IndexOf(';');
+            if (semi <= 0 || semi >= segment.Length - 1)
+            {
+                return false;
+            }
+
+            string name = segment[..semi];
+            if (!NameRules.IsValidSlotName(name, out _))
+            {
+                return false;
+            }
+
+            if (!FanCurve.TryParse(segment[(semi + 1)..], out List<FanCurvePoint> points, out _))
+            {
+                return false;
+            }
+
+            parsed.Add(new CoolerSlotState { Name = name, Points = points });
+        }
+
+        slots = parsed;
+        return true;
+    }
+
+    private void HandleLinkLost(string reason)
+    {
+        if (_userDisconnected || State == ConnectionState.Reconnecting || State == ConnectionState.Disconnected)
+        {
+            return;
+        }
+
+        EmitLog(LogLevel.Warning, $"蓝牙链路中断: {reason}");
+        _ = Task.Run(async () =>
+        {
+            await ClosePortInternalAsync();
+            ResetEnhancedState();
+            if (_autoReconnect && !_userDisconnected)
+            {
+                StartReconnectLoop();
+            }
+            else
+            {
+                UpdateState(ConnectionState.Disconnected, $"连接已断开: {reason}");
+            }
+        });
+    }
+
+    private void StartReconnectLoop()
+    {
+        CancelReconnectLoop();
+        _reconnectCts = new CancellationTokenSource();
+        CancellationToken ct = _reconnectCts.Token;
+
+        _reconnectTask = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested && _autoReconnect && !_userDisconnected)
+            {
+                int delaySec = BackoffSeconds[Math.Min(_reconnectAttempt, BackoffSeconds.Length - 1)];
+                _reconnectAttempt++;
+
+                UpdateState(ConnectionState.Reconnecting, $"设备离线，{delaySec} 秒后重试 (第 {_reconnectAttempt} 次)");
+                EmitLog(LogLevel.Info, $"散热器暂不可达，{delaySec} 秒后静默重试（第 {_reconnectAttempt} 次）");
+
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(delaySec), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                bool ok = await TryOpenOnceAsync(ct);
+                if (ok)
+                {
+                    return;
+                }
+            }
+        }, ct);
+    }
+
+    private void StartEnhancedProbe()
+    {
+        _seenState = false;
+        CancelEnhancedProbe();
+        _probeCts = new CancellationTokenSource();
+        CancellationToken ct = _probeCts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (!ct.IsCancellationRequested && !_seenState && State == ConnectionState.Connected)
+            {
+                IsEnhancedProtocol = false;
+                EnhancedProtocolChanged?.Invoke(false);
+            }
+        }, ct);
+    }
+
+    private void CancelEnhancedProbe()
+    {
+        try
+        {
+            _probeCts?.Cancel();
+            _probeCts?.Dispose();
+        }
+        catch
+        {
+            // ignore
+        }
+        finally
+        {
+            _probeCts = null;
+        }
+    }
+
+    private void CancelHeartbeat()
+    {
+        try
+        {
+            _heartbeatCts?.Cancel();
+            _heartbeatCts?.Dispose();
+        }
+        catch
+        {
+            // ignore
+        }
+        finally
+        {
+            _heartbeatCts = null;
+        }
+    }
+
+    private void ResetEnhancedState()
+    {
+        bool wasEnhanced = IsEnhancedProtocol;
+        IsEnhancedProtocol = false;
+        LastDeviceState = null;
+        _seenState = false;
+        _lastStateSignature = null;
+        CancelEnhancedProbe();
+        CancelHeartbeat();
+        if (wasEnhanced)
+        {
+            EnhancedProtocolChanged?.Invoke(false);
+        }
+    }
+
+    private void CancelReconnectLoop()
+    {
+        try
+        {
+            _reconnectCts?.Cancel();
+            _reconnectCts?.Dispose();
+        }
+        catch
+        {
+            // ignore
+        }
+        finally
+        {
+            _reconnectCts = null;
+        }
+    }
+
+    private async Task ClosePortInternalAsync()
+    {
+        await _ioLock.WaitAsync();
+        try
+        {
+            await ClosePortUnsafeAsync();
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    private async Task ClosePortUnsafeAsync()
+    {
+        CancelHeartbeat();
+        CancelEnhancedProbe();
+
+        try
+        {
+            _sessionCts?.Cancel();
+        }
+        catch
+        {
+            // ignore
+        }
+
+        SerialPort? portToClose = _port;
+        _port = null;
+
+        if (portToClose is not null)
+        {
+            try
+            {
+                if (portToClose.IsOpen)
+                {
+                    portToClose.DiscardInBuffer();
+                    portToClose.DiscardOutBuffer();
+                    portToClose.Close();
+                }
+            }
+            catch
+            {
+                // ignore
+            }
+            finally
+            {
+                portToClose.Dispose();
+            }
+        }
+
+        if (_readLoopTask is not null)
+        {
+            try
+            {
+                await _readLoopTask.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+                // ignore
+            }
+            _readLoopTask = null;
+        }
+
+        _sessionCts?.Dispose();
+        _sessionCts = null;
+    }
+
+    private static string SimplifyBluetoothError(Exception ex)
+    {
+        string msg = ex.Message.Trim();
+        if (msg.Contains("信号灯超时", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("semaphore timeout", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+        {
+            return "蓝牙连接超时（散热器可能未通电或超出蓝牙范围）";
+        }
+
+        if (msg.Contains("访问被拒绝", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("Access", StringComparison.OrdinalIgnoreCase))
+        {
+            return "串口被其他程序占用（请检查旧版程序是否仍在后台运行）";
+        }
+
+        if (msg.Contains("不存在", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("not exist", StringComparison.OrdinalIgnoreCase))
+        {
+            return "串口不存在（请点击刷新端口列表）";
+        }
+
+        return msg;
+    }
+
+    private void UpdateState(ConnectionState state, string detail)
+    {
+        State = state;
+        StateChanged?.Invoke(state, detail);
+    }
+
+    private void EmitLog(LogLevel level, string message)
+    {
+        LogEmitted?.Invoke(level, message);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _userDisconnected = true;
+        CancelReconnectLoop();
+        ResetEnhancedState();
+        if (_reconnectTask is not null)
+        {
+            try { await _reconnectTask.WaitAsync(TimeSpan.FromSeconds(1)); } catch { }
+        }
+
+        if (_heartbeatTask is not null)
+        {
+            try { await _heartbeatTask.WaitAsync(TimeSpan.FromSeconds(1)); } catch { }
+        }
+
+        await ClosePortInternalAsync();
+        _ioLock.Dispose();
+    }
+}

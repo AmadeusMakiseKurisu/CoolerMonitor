@@ -1,0 +1,142 @@
+using System.Text.Json.Serialization;
+
+namespace CoolerMonitor.Models;
+
+/// <summary>程序版本的唯一来源：界面与程序集版本保持一致，避免硬编码漂移。</summary>
+public static class AppInfo
+{
+    private static readonly Version AssemblyVersion =
+        typeof(AppInfo).Assembly.GetName().Version ?? new Version(3, 0, 0, 0);
+
+    /// <summary>完整版本号，例如 3.0.0。</summary>
+    public static string Version =>
+        $"{AssemblyVersion.Major}.{AssemblyVersion.Minor}.{Math.Max(AssemblyVersion.Build, 0)}";
+
+    /// <summary>界面展示的短版本号，例如 v3.0。</summary>
+    public static string DisplayVersion => $"v{AssemblyVersion.Major}.{AssemblyVersion.Minor}";
+}
+
+public enum DataSourceMode
+{
+    Auto,
+    Aida64Registry,
+    Aida64SharedMemory
+}
+
+public enum ConnectionState
+{
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting
+}
+
+public enum LogLevel
+{
+    Info,
+    Success,
+    Warning,
+    Error
+}
+
+public sealed record SensorOption(
+    string Id,
+    string Label,
+    float Value,
+    bool IsCpuCandidate,
+    bool IsGpuCandidate,
+    string ShortTag = "",
+    string HintText = "")
+{
+    public string DisplayName => string.IsNullOrWhiteSpace(ShortTag)
+        ? $"{Label} ({Id})"
+        : $"{Label} · {ShortTag}";
+
+    public string FullHint => string.IsNullOrWhiteSpace(HintText)
+        ? $"传感器 ID: {Id}"
+        : $"{HintText} ({Id})";
+
+    public override string ToString() => DisplayName;
+}
+
+public sealed record SerialPortOption(
+    string PortName,
+    string DeviceName,
+    string? BluetoothMac,
+    bool IsBluetooth,
+    bool IsIncomingPort,
+    int SortPriority)
+{
+    public string DisplayName => string.IsNullOrWhiteSpace(DeviceName)
+        ? PortName
+        : $"{PortName} — {DeviceName}";
+
+    public override string ToString() => DisplayName;
+}
+
+public sealed record TemperatureReading(
+    float? CpuTemp,
+    float? GpuTemp,
+    string CpuSensorLabel,
+    string GpuSensorLabel,
+    bool GpuSleeping,
+    bool HasSourceData,
+    string ActiveSourceName,
+    string? DiagnosticMessage,
+    DateTime Timestamp);
+
+public sealed record LogEntry(
+    DateTime Timestamp,
+    LogLevel Level,
+    string Message)
+{
+    public string TimeText => Timestamp.ToString("HH:mm:ss");
+    public string LevelTag => Level switch
+    {
+        LogLevel.Success => "OK",
+        LogLevel.Warning => "WARN",
+        LogLevel.Error => "ERR",
+        _ => "INFO"
+    };
+}
+
+public sealed class AppSettings
+{
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public DataSourceMode DataSource { get; set; } = DataSourceMode.Auto;
+
+    public int RefreshIntervalSeconds { get; set; } = 3;
+
+    public string CpuSensorId { get; set; } = "TCPUPKG";
+
+    public string GpuSensorId { get; set; } = "TGPU1HOT";
+
+    public string PreferredPort { get; set; } = string.Empty;
+
+    public string PreferredBluetoothMac { get; set; } = string.Empty;
+
+    public bool AutoConnectOnStart { get; set; } = true;
+
+    public bool AutoReconnect { get; set; } = true;
+
+    public bool StartMinimized { get; set; } = false;
+
+    public bool MinimizeToTrayOnClose { get; set; } = true;
+
+    public bool StartWithWindows { get; set; } = false;
+
+    public bool ShowTempInTray { get; set; } = true;
+
+    public bool IsDarkTheme { get; set; } = true;
+
+    public bool SendZeroWhenGpuSleeps { get; set; } = true;
+
+    /// <summary>噪音校准稳定等待秒数；0 表示旧配置未设置，按默认值处理。</summary>
+    public int NoiseSettleSeconds { get; set; } = 6;
+
+    /// <summary>噪音校准采样秒数；0 表示旧配置未设置，按默认值处理。</summary>
+    public int NoiseSampleSeconds { get; set; } = 3;
+
+    /// <summary>上次选择的录音设备 ID，重新启动后优先恢复。</summary>
+    public string NoiseMicrophoneId { get; set; } = string.Empty;
+}

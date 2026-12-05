@@ -1,0 +1,11 @@
+# Build outputs
+bin/
+obj/
+publish/
+publish-standalone/
+*.pdb
+
+# IDE / user state
+.vs/
+*.user
+*.suo

@@ -1,0 +1,906 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json.Serialization;
+
+namespace CoolerMonitor.Models;
+
+/// <summary>
+/// 曲线节点：温度与目标占空比（0–100%）。RPM 只作为界面辅助值，
+/// 设备协议/固件都直接使用占空比。
+/// </summary>
+public sealed class FanCurvePoint
+{
+    public int TemperatureC { get; set; }
+
+    private int _dutyPercent;
+
+    /// <summary>v3 曲线库的主存储值：占空比 0–100%；setter 统一夹取。</summary>
+    public int DutyPercent
+    {
+        get => _dutyPercent;
+        set => _dutyPercent = Math.Clamp(value, 0, 100);
+    }
+
+    /// <summary>界面辅助值；读写都会换算到占空比。JSON 不保存。</summary>
+    [JsonIgnore]
+    public int Rpm
+    {
+        get => FanCurve.DutyToRpm(DutyPercent);
+        set => DutyPercent = FanCurve.RpmToDuty(value);
+    }
+
+    public FanCurvePoint()
+    {
+    }
+
+    /// <summary>兼容旧调用：第二个参数按 RPM 解释，内部存为占空比。</summary>
+    public FanCurvePoint(int temperatureC, int rpm)
+    {
+        TemperatureC = temperatureC;
+        Rpm = rpm;
+    }
+
+    public FanCurvePoint Clone() => new()
+    {
+        TemperatureC = TemperatureC,
+        DutyPercent = DutyPercent
+    };
+}
+
+/// <summary>
+/// 固定 5 点的温度→转速曲线。电脑预览与固件使用同一套分段线性插值；
+/// 曲线库以占空比为准，RPM 仅由 FanSpec 统一换算用于展示。
+/// </summary>
+public static class FanCurve
+{
+    public const int PointCount = 5;
+
+    public static List<FanCurvePoint> CreateQuiet() =>
+    [
+        new(0, FanCurve.DutyToRpm(10)),
+        new(25, FanCurve.DutyToRpm(30)),
+        new(50, FanCurve.DutyToRpm(50)),
+        new(75, FanCurve.DutyToRpm(70)),
+        new(100, FanCurve.DutyToRpm(90))
+    ];
+
+    public static List<FanCurvePoint> CreateBalanced() =>
+    [
+        new(0, FanCurve.DutyToRpm(15)),
+        new(30, FanCurve.DutyToRpm(44)),
+        new(60, FanCurve.DutyToRpm(72)),
+        new(90, FanCurve.DutyToRpm(100)),
+        new(100, FanCurve.DutyToRpm(100))
+    ];
+
+    public static List<FanCurvePoint> CreateTurbo() =>
+    [
+        new(0, FanCurve.DutyToRpm(20)),
+        new(25, FanCurve.DutyToRpm(49)),
+        new(50, FanCurve.DutyToRpm(78)),
+        new(70, FanCurve.DutyToRpm(100)),
+        new(100, FanCurve.DutyToRpm(100))
+    ];
+
+    public static List<FanCurvePoint> CreatePreset(string? name)
+    {
+        if (string.Equals(name, "QUIET", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateQuiet();
+        }
+
+        if (string.Equals(name, "TURBO", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateTurbo();
+        }
+
+        return CreateBalanced();
+    }
+
+    /// <summary>RPM → 设备占空比；统一委托 FanSpec，避免多处舍入规则漂移。</summary>
+    public static int RpmToDuty(int rpm) => FanSpec.DutyFromRpm(rpm);
+
+    /// <summary>设备占空比 → RPM；统一委托 FanSpec（四舍五入到 10 RPM）。</summary>
+    public static int DutyToRpm(int dutyPercent) => FanSpec.EstimateRpm(dutyPercent);
+
+    public static List<FanCurvePoint> Clone(IReadOnlyList<FanCurvePoint> points)
+    {
+        var copy = new List<FanCurvePoint>(points.Count);
+        foreach (FanCurvePoint point in points)
+        {
+            copy.Add(point.Clone());
+        }
+
+        return copy;
+    }
+
+    public static bool IsValid(IReadOnlyList<FanCurvePoint>? points, out string? error)
+    {
+        if (points is null || points.Count != PointCount)
+        {
+            error = $"曲线必须正好 {PointCount} 个点";
+            return false;
+        }
+
+        for (int i = 0; i < points.Count; i++)
+        {
+            FanCurvePoint point = points[i];
+            if (point.TemperatureC < 0 || point.TemperatureC > 100)
+            {
+                error = "温度必须在 0–100°C";
+                return false;
+            }
+
+            if (point.Rpm < 0 || point.Rpm > FanSpec.MaxRpm)
+            {
+                error = $"转速必须在 0–{FanSpec.MaxRpm} RPM";
+                return false;
+            }
+
+            if (i > 0)
+            {
+                if (point.TemperatureC <= points[i - 1].TemperatureC)
+                {
+                    error = "温度必须严格递增";
+                    return false;
+                }
+
+                if (point.Rpm < points[i - 1].Rpm)
+                {
+                    error = "转速不能随温度下降";
+                    return false;
+                }
+            }
+        }
+
+        error = null;
+        return true;
+    }
+
+    /// <summary>按温度分段线性插值，返回目标 RPM。</summary>
+    public static int Evaluate(IReadOnlyList<FanCurvePoint> points, float temperatureC)
+    {
+        if (points.Count == 0)
+        {
+            return 0;
+        }
+
+        if (temperatureC <= points[0].TemperatureC)
+        {
+            return points[0].Rpm;
+        }
+
+        if (temperatureC >= points[^1].TemperatureC)
+        {
+            return points[^1].Rpm;
+        }
+
+        for (int i = 0; i < points.Count - 1; i++)
+        {
+            FanCurvePoint left = points[i];
+            FanCurvePoint right = points[i + 1];
+            if (temperatureC > right.TemperatureC)
+            {
+                continue;
+            }
+
+            int span = right.TemperatureC - left.TemperatureC;
+            if (span <= 0)
+            {
+                return right.Rpm;
+            }
+
+            float ratio = (temperatureC - left.TemperatureC) / span;
+            return (int)Math.Round(left.Rpm + ratio * (right.Rpm - left.Rpm), MidpointRounding.AwayFromZero);
+        }
+
+        return points[^1].Rpm;
+    }
+
+    /// <summary>固件协议：温度:占空比；RPM 在这里换算成 duty。</summary>
+    public static string ToProtocol(IReadOnlyList<FanCurvePoint> points)
+    {
+        var sb = new StringBuilder(points.Count * 8);
+        for (int i = 0; i < points.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(',');
+            }
+
+            sb.Append(points[i].TemperatureC.ToString(CultureInfo.InvariantCulture));
+            sb.Append(':');
+            sb.Append(points[i].DutyPercent.ToString(CultureInfo.InvariantCulture));
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>解析固件回传的 温度:占空比，占空比由 FanSpec 统一还原为 RPM。</summary>
+    public static bool TryParse(string? text, out List<FanCurvePoint> points, out string? error)
+    {
+        points = [];
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            error = "曲线为空";
+            return false;
+        }
+
+        string[] segments = text.Split(',', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length != PointCount)
+        {
+            error = $"曲线必须正好 {PointCount} 个点";
+            return false;
+        }
+
+        foreach (string segment in segments)
+        {
+            string[] parts = segment.Split(':', StringSplitOptions.TrimEntries);
+            if (parts.Length != 2 ||
+                !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int t) ||
+                !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int d))
+            {
+                error = "曲线格式应为 温度:占空比";
+                points = [];
+                return false;
+            }
+
+            points.Add(new FanCurvePoint(t, DutyToRpm(d)));
+        }
+
+        return IsValid(points, out error);
+    }
+
+    public static string Summary(IReadOnlyList<FanCurvePoint> points)
+    {
+        var sb = new StringBuilder();
+        for (int i = 0; i < points.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(" · ");
+            }
+
+            sb.Append(points[i].TemperatureC);
+            sb.Append('→');
+            sb.Append(points[i].DutyPercent);
+            sb.Append('%');
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 设备只保存占空比，因此比较曲线时按占空比归一化，
+    /// 避免 1234 RPM 与回读的 1248 RPM 被判成不同步。
+    /// </summary>
+    public static bool AreEqual(IReadOnlyList<FanCurvePoint>? a, IReadOnlyList<FanCurvePoint>? b)
+    {
+        if (ReferenceEquals(a, b))
+        {
+            return true;
+        }
+
+        if (a is null || b is null || a.Count != b.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < a.Count; i++)
+        {
+            if (a[i].TemperatureC != b[i].TemperatureC || a[i].DutyPercent != b[i].DutyPercent)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}
+
+public sealed class CurveProfile : INotifyPropertyChanged
+{
+    private string _name = string.Empty;
+    private List<FanCurvePoint> _points = [];
+
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+
+    public string Name
+    {
+        get => _name;
+        set
+        {
+            if (_name == value)
+            {
+                return;
+            }
+
+            _name = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public List<FanCurvePoint> Points
+    {
+        get => _points;
+        set
+        {
+            _points = value ?? [];
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(Summary));
+        }
+    }
+
+    [JsonIgnore]
+    public string Summary => FanCurve.Summary(_points);
+
+    /// <summary>最高点 RPM，用于列表右侧的快速预览。</summary>
+    [JsonIgnore]
+    public string MaxRpmText
+    {
+        get
+        {
+            if (_points.Count == 0)
+            {
+                return "--";
+            }
+
+            int maxRpm = _points.Max(p => p.Rpm);
+            return $"{FanCurve.RpmToDuty(maxRpm)}% · {maxRpm:N0} RPM";
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public void RaisePointsChanged()
+    {
+        OnPropertyChanged(nameof(Points));
+        OnPropertyChanged(nameof(Summary));
+        OnPropertyChanged(nameof(MaxRpmText));
+    }
+
+    public CurveProfile Clone(string name, string id)
+    {
+        return new CurveProfile
+        {
+            Id = id,
+            Name = name,
+            Points = FanCurve.Clone(_points)
+        };
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
+    {
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
+}
+
+/// <summary>
+/// 手动挡位：选择挡位 = 手动模式 + #DUTY（RPM 换算成占空比）。
+/// </summary>
+public sealed class GearProfile : INotifyPropertyChanged
+{
+    private int _no;
+    private string _name = string.Empty;
+    private int _dutyPercent;
+
+    public GearProfile()
+    {
+    }
+
+    public GearProfile(int no, string name, int rpm)
+    {
+        _no = no;
+        _name = name;
+        Rpm = rpm;
+    }
+
+    public int No
+    {
+        get => _no;
+        set
+        {
+            if (_no == value)
+            {
+                return;
+            }
+
+            _no = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public string Name
+    {
+        get => _name;
+        set
+        {
+            if (_name == value)
+            {
+                return;
+            }
+
+            _name = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>v3 挡位主存储值：占空比 0–100%。</summary>
+    public int DutyPercent
+    {
+        get => _dutyPercent;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, 100);
+            if (_dutyPercent == clamped)
+            {
+                return;
+            }
+
+            _dutyPercent = clamped;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(Rpm));
+            OnPropertyChanged(nameof(DutyText));
+            OnPropertyChanged(nameof(RpmText));
+        }
+    }
+
+    /// <summary>界面辅助值；读写都会换算到占空比。JSON 不保存。</summary>
+    [JsonIgnore]
+    public int Rpm
+    {
+        get => FanCurve.DutyToRpm(_dutyPercent);
+        set => DutyPercent = FanCurve.RpmToDuty(value);
+    }
+
+    [JsonIgnore]
+    public string DutyText => string.Create(CultureInfo.InvariantCulture, $"#DUTY {DutyPercent}");
+
+    [JsonIgnore]
+    public string RpmText => string.Create(CultureInfo.InvariantCulture, $"{Rpm:N0} RPM");
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
+    {
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
+}
+
+public sealed class SlotAssignment
+{
+    public string ProfileId { get; set; } = string.Empty;
+
+    public string Name { get; set; } = string.Empty;
+
+    public SlotAssignment()
+    {
+    }
+
+    public SlotAssignment(string profileId, string name)
+    {
+        ProfileId = profileId;
+        Name = name;
+    }
+
+    public SlotAssignment Clone() => new(ProfileId, Name);
+}
+
+public sealed class CurveLibrary
+{
+    public const int CurrentVersion = 3;
+
+    public int Version { get; set; } = CurrentVersion;
+
+    public ObservableCollection<CurveProfile> Profiles { get; set; } = [];
+
+    public ObservableCollection<SlotAssignment> Slots { get; set; } = [];
+
+    /// <summary>手动挡位表，独立于自动槽位。</summary>
+    public ObservableCollection<GearProfile> Gears { get; set; } = [];
+
+    /// <summary>智能调节设置（PC 端计算，v2 新增）。</summary>
+    public SmartControlSettings Smart { get; set; } = new();
+
+    /// <summary>时间表条目（v2 新增）；到点由 PC 下发 #MODE / #DUTY。</summary>
+    public ObservableCollection<ScheduleEntry> Schedules { get; set; } = [];
+
+    public CurveProfile? GetProfile(string? id)
+    {
+        if (string.IsNullOrEmpty(id))
+        {
+            return null;
+        }
+
+        foreach (CurveProfile profile in Profiles)
+        {
+            if (string.Equals(profile.Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                return profile;
+            }
+        }
+
+        return null;
+    }
+
+    public static List<GearProfile> CreateDefaultGears() =>
+    [
+        new(1, "低", FanCurve.DutyToRpm(30)),
+        new(2, "中", FanCurve.DutyToRpm(60)),
+        new(3, "高", FanCurve.DutyToRpm(100))
+    ];
+
+    public static CurveLibrary CreateDefault()
+    {
+        var library = new CurveLibrary { Version = CurrentVersion };
+        var quiet = new CurveProfile { Id = Guid.NewGuid().ToString("N"), Name = "QUIET", Points = FanCurve.CreateQuiet() };
+        var balanced = new CurveProfile { Id = Guid.NewGuid().ToString("N"), Name = "BALANCED", Points = FanCurve.CreateBalanced() };
+        var turbo = new CurveProfile { Id = Guid.NewGuid().ToString("N"), Name = "TURBO", Points = FanCurve.CreateTurbo() };
+        library.Profiles.Add(quiet);
+        library.Profiles.Add(balanced);
+        library.Profiles.Add(turbo);
+        library.Slots.Add(new SlotAssignment(quiet.Id, "QUIET"));
+        library.Slots.Add(new SlotAssignment(balanced.Id, "BALANCED"));
+        library.Slots.Add(new SlotAssignment(turbo.Id, "TURBO"));
+        library.Gears = new ObservableCollection<GearProfile>(CreateDefaultGears());
+        library.Smart = new SmartControlSettings();
+        library.Schedules = [];
+        return library;
+    }
+
+    /// <summary>
+    /// 读取损坏/手改过的 profiles.json 后做一次自修复，绝不因坏数据崩溃。
+    /// </summary>
+    public void Normalize()
+    {
+        Version = CurrentVersion;
+        Profiles ??= [];
+        Slots ??= [];
+        Gears ??= [];
+        Schedules ??= [];
+        Smart ??= new SmartControlSettings();
+        Smart.Normalize();
+
+        if (Profiles.Count == 0)
+        {
+            CurveLibrary defaults = CreateDefault();
+            ReplaceAll(Profiles, defaults.Profiles);
+            ReplaceAll(Slots, defaults.Slots);
+            ReplaceAll(Gears, defaults.Gears);
+            NormalizeSchedules();
+            return;
+        }
+
+        var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedProfileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < Profiles.Count; i++)
+        {
+            CurveProfile profile = Profiles[i];
+            if (string.IsNullOrWhiteSpace(profile.Id) || !usedIds.Add(profile.Id))
+            {
+                profile.Id = Guid.NewGuid().ToString("N");
+                usedIds.Add(profile.Id);
+            }
+
+            if (!NameRules.IsValidProfileName(profile.Name, out _))
+            {
+                profile.Name = MakeUniqueProfileName($"CURVE{i + 1}", usedProfileNames);
+            }
+            else if (!usedProfileNames.Add(profile.Name))
+            {
+                profile.Name = MakeUniqueProfileName(profile.Name, usedProfileNames);
+            }
+
+            if (!FanCurve.IsValid(profile.Points, out _))
+            {
+                profile.Points = FanCurve.CreateBalanced();
+            }
+        }
+
+        var validSlots = new List<SlotAssignment>();
+        var usedSlotNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (SlotAssignment slot in Slots)
+        {
+            CurveProfile? profile = GetProfile(slot.ProfileId);
+            if (profile is null)
+            {
+                continue;
+            }
+
+            string name = slot.Name?.Trim() ?? string.Empty;
+            if (!NameRules.IsValidSlotName(name, out _))
+            {
+                name = MakeUniqueSlotName($"SLOT{validSlots.Count + 1}", usedSlotNames);
+            }
+            else if (!usedSlotNames.Add(name))
+            {
+                name = MakeUniqueSlotName(name, usedSlotNames);
+            }
+
+            validSlots.Add(new SlotAssignment(profile.Id, name));
+            if (validSlots.Count >= NameRules.MaxSlots)
+            {
+                break;
+            }
+        }
+
+        // 设备支持 3–8 个自动槽位：不足 3 个时用库中曲线补齐，保证模式顺序稳定。
+        int padIndex = 0;
+        while (validSlots.Count < NameRules.MinSlots)
+        {
+            CurveProfile profile = Profiles[padIndex % Profiles.Count];
+            padIndex++;
+            string name = MakeUniqueSlotName($"SLOT{validSlots.Count + 1}", usedSlotNames);
+            validSlots.Add(new SlotAssignment(profile.Id, name));
+        }
+
+        ReplaceAll(Slots, validSlots);
+
+        if (Gears.Count == 0)
+        {
+            ReplaceAll(Gears, CreateDefaultGears());
+            NormalizeSchedules();
+            return;
+        }
+
+        var normalizedGears = new List<GearProfile>();
+        var usedGearNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (GearProfile gear in Gears)
+        {
+            if (normalizedGears.Count >= NameRules.MaxGears)
+            {
+                break;
+            }
+
+            string name = gear.Name?.Trim() ?? string.Empty;
+            if (!NameRules.IsValidGearName(name, out _))
+            {
+                name = MakeUniqueGearName($"挡位{normalizedGears.Count + 1}", usedGearNames);
+            }
+            else if (!usedGearNames.Add(name))
+            {
+                name = MakeUniqueGearName(name, usedGearNames);
+            }
+
+            int rpm = Math.Clamp(gear.Rpm, 0, FanSpec.MaxRpm);
+            normalizedGears.Add(new GearProfile(normalizedGears.Count + 1, name, rpm));
+        }
+
+        ReplaceAll(Gears, normalizedGears);
+
+        // 智能基准指向已删除的槽位/挡位时回退到“跟随当前生效槽位”
+        if (Smart.BaseSlotNumber > Slots.Count)
+        {
+            Smart.BaseSlotNumber = 0;
+        }
+
+        if (Smart.BaseGearNumber > 0 && Gears.All(g => g.No != Smart.BaseGearNumber))
+        {
+            Smart.BaseGearNumber = 0;
+        }
+
+        NormalizeSchedules();
+    }
+
+    /// <summary>时间表自修复：补 Id、修时间、清理失效目标；目标全部失效时回退到第一个槽位/挡位。</summary>
+    private void NormalizeSchedules()
+    {
+        var result = new List<ScheduleEntry>();
+        var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (ScheduleEntry? entry in Schedules)
+        {
+            if (entry is null || result.Count >= ScheduleEntry.MaxEntries)
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(entry.Id) || !usedIds.Add(entry.Id))
+            {
+                entry.Id = Guid.NewGuid().ToString("N");
+                usedIds.Add(entry.Id);
+            }
+
+            entry.Normalize();
+            if (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) ||
+                (kind == ScheduleTargetKind.Slot && number > Slots.Count) ||
+                (kind == ScheduleTargetKind.Gear && Gears.All(g => g.No != number)))
+            {
+                entry.Target = Slots.Count > 0
+                    ? ScheduleTarget.SlotKey(1)
+                    : ScheduleTarget.GearKey(Gears.Count > 0 ? Gears[0].No : 1);
+            }
+
+            result.Add(entry);
+        }
+
+        ReplaceAll(Schedules, result);
+    }
+
+    private static void ReplaceAll<T>(ObservableCollection<T> target, IEnumerable<T> source)
+    {
+        var items = source.ToList();
+        bool same = items.Count == target.Count;
+        if (same)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (!ReferenceEquals(items[i], target[i]))
+                {
+                    same = false;
+                    break;
+                }
+            }
+        }
+
+        if (same)
+        {
+            // 内容引用未变时不重建集合，避免每次保存都刷新界面、打断输入
+            return;
+        }
+
+        target.Clear();
+        foreach (T item in items)
+        {
+            target.Add(item);
+        }
+    }
+
+    public static string MakeUniqueProfileName(string baseName, ISet<string> used)
+    {
+        string candidate = baseName;
+        int suffix = 2;
+        while (!used.Add(candidate))
+        {
+            candidate = $"{baseName}{suffix++}";
+        }
+
+        return candidate;
+    }
+
+    public static string MakeUniqueSlotName(string baseName, ISet<string> used)
+    {
+        string candidate = baseName.Length > NameRules.SlotNameMax
+            ? baseName[..NameRules.SlotNameMax]
+            : baseName;
+        int suffix = 2;
+        while (!used.Add(candidate))
+        {
+            string tail = suffix++.ToString(CultureInfo.InvariantCulture);
+            int keep = Math.Max(1, NameRules.SlotNameMax - tail.Length);
+            candidate = (baseName.Length > keep ? baseName[..keep] : baseName) + tail;
+        }
+
+        return candidate;
+    }
+
+    public static string MakeUniqueGearName(string baseName, ISet<string> used)
+    {
+        if (baseName.Length > NameRules.GearNameMax)
+        {
+            baseName = baseName[..NameRules.GearNameMax];
+        }
+
+        string candidate = baseName;
+        int suffix = 2;
+        while (!used.Add(candidate))
+        {
+            string tail = suffix++.ToString(CultureInfo.InvariantCulture);
+            int keep = Math.Max(1, NameRules.GearNameMax - tail.Length);
+            candidate = (baseName.Length > keep ? baseName[..keep] : baseName) + tail;
+        }
+
+        return candidate;
+    }
+}
+
+public sealed class CoolerSlotState
+{
+    public string Name { get; init; } = string.Empty;
+
+    public List<FanCurvePoint> Points { get; init; } = [];
+
+    public string Summary => FanCurve.Summary(Points);
+}
+
+public sealed class CoolerDeviceState
+{
+    public bool IsManual { get; init; }
+
+    public int SlotNumber { get; init; }
+
+    public int SlotCount { get; init; }
+
+    public List<CoolerSlotState> Slots { get; init; } = [];
+
+    public int Duty { get; init; }
+
+    public int FrequencyHz { get; init; }
+
+    public int PeriodSeconds { get; init; }
+
+    public int OffDuty { get; init; }
+
+    public bool PcConnected { get; init; }
+
+    public DateTime UpdatedAt { get; init; }
+}
+
+public static class NameRules
+{
+    public const int SlotNameMax = 8;
+    public const int ProfileNameMax = 12;
+    public const int GearNameMax = 12;
+    public const int MaxSlots = 8;
+    public const int MinSlots = 3;
+    public const int MaxGears = 8;
+
+    public static bool IsValidSlotName(string? name, out string? error)
+    {
+        return IsValidAsciiName(name, SlotNameMax, out error) &&
+               !string.Equals(name, "MANUAL", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsValidProfileName(string? name, out string? error)
+    {
+        return IsValidAsciiName(name, ProfileNameMax, out error);
+    }
+
+    /// <summary>挡位名称只用于界面，允许中文，限制长度且不含控制字符。</summary>
+    public static bool IsValidGearName(string? name, out string? error)
+    {
+        string trimmed = name?.Trim() ?? string.Empty;
+        if (trimmed.Length == 0)
+        {
+            error = "挡位名称不能为空";
+            return false;
+        }
+
+        if (trimmed.Length > GearNameMax)
+        {
+            error = $"挡位名称最多 {GearNameMax} 个字符";
+            return false;
+        }
+
+        foreach (char c in trimmed)
+        {
+            if (char.IsControl(c))
+            {
+                error = "挡位名称不能包含控制字符";
+                return false;
+            }
+        }
+
+        error = null;
+        return true;
+    }
+
+    private static bool IsValidAsciiName(string? name, int maxLength, out string? error)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            error = "名称不能为空";
+            return false;
+        }
+
+        if (name.Length > maxLength)
+        {
+            error = $"名称最多 {maxLength} 个字符";
+            return false;
+        }
+
+        foreach (char c in name)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c != '_' && c != '-')
+            {
+                error = "仅允许 ASCII 字母、数字、_、-";
+                return false;
+            }
+        }
+
+        error = null;
+        return true;
+    }
+}
