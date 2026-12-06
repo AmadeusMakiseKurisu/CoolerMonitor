@@ -49,7 +49,8 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     private volatile bool _binaryMode;
     private byte _txFrameSeq;
     private readonly StringBuilder _asciiLine = new();
-    private readonly byte[] _frameBuffer = new byte[520];
+    // 协议 v3 的 #STATE 最长约 513 字节，旧上限 520 只剩 6 字节余量；加大到 1024
+    private readonly byte[] _frameBuffer = new byte[1024];
     private int _frameState;
     private int _frameLen;
     private int _framePos;
@@ -57,6 +58,13 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     private byte _frameSeq;
     private byte _frameCrcLo;
     private ushort _frameCrc;
+
+    /// <summary>本程序只认协议 v3：握手回 “#HELLO 3” 才进入二进制帧，其余版本一律不发命令。</summary>
+    public const int RequiredProtocolVersion = 3;
+
+    // 0 表示未知（还没握手或设备没应答）；握手成功后记为 3
+    private volatile int _protocolVersion;
+    private volatile bool _firmwareRejected;
 
     public ConnectionState State { get; private set; } = ConnectionState.Disconnected;
     public string? ActivePortName => _port?.IsOpen == true ? _port.PortName : _targetPort;
@@ -66,12 +74,25 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     public bool IsEnhancedProtocol { get; private set; }
     public CoolerDeviceState? LastDeviceState { get; private set; }
 
+    /// <summary>握手得到的协议版本；0 表示未知。</summary>
+    public int ProtocolVersion => _protocolVersion;
+
+    /// <summary>握手后固件版本不为 3：连接保留，但除 #HELLO 外不再发任何命令。</summary>
+    public bool IsFirmwareRejected => _firmwareRejected;
+
     public event Action<ConnectionState, string>? StateChanged;
     public event Action<int, DateTime>? DutyCycleUpdated;
     public event Action<int, int>? RpmUpdated;
     public event Action<CoolerDeviceState>? DeviceStateUpdated;
     public event Action<bool>? EnhancedProtocolChanged;
     public event Action<LogLevel, string>? LogEmitted;
+
+    /// <summary>
+    /// 握手被拒（固件回复的版本不为 3，或重试完仍没有应答）。每次连接只触发一次；
+    /// 连接保留，界面据此常驻显示“固件过旧”并提示升级固件。
+    /// 与其它事件一样可能在读循环线程上触发，界面需要切回 UI 线程。
+    /// </summary>
+    public event Action? FirmwareRejected;
 
     public void SetAutoReconnect(bool enabled)
     {
@@ -119,6 +140,12 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     public async Task<bool> SendTemperaturesAsync(float? cpuTemp, float? gpuTemp, bool sendZeroGpu, CancellationToken ct)
     {
         if (State != ConnectionState.Connected || _port is null)
+        {
+            return false;
+        }
+
+        // 温度推送不经过 SendCommandAsync，这里单独过协议门禁：握手确认 v3 之前一律不发
+        if (!IsProtocolAccepted)
         {
             return false;
         }
@@ -303,9 +330,29 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         _frameCrc = 0;
     }
 
+    /// <summary>
+    /// 发送门禁：握手确认协议 v3 之后才放行全部命令（含心跳与 #GET）；
+    /// 版本不为 3 时只放行 #HELLO，其余一律拒绝，不向设备发任何字节。
+    /// </summary>
+    private bool IsSendAllowed(string command)
+    {
+        return IsProtocolAccepted ||
+               command.StartsWith("#HELLO", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool IsProtocolAccepted => _protocolVersion == RequiredProtocolVersion;
+
+    /// <summary>握手已有结果：确认了协议版本，或固件被拒。</summary>
+    private bool IsHandshakeSettled => _protocolVersion != 0 || _firmwareRejected;
+
     public async Task<bool> SendCommandAsync(string command, CancellationToken ct = default)
     {
         if (State != ConnectionState.Connected || _port is null)
+        {
+            return false;
+        }
+
+        if (!IsSendAllowed(command))
         {
             return false;
         }
@@ -468,31 +515,60 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             EmitLog(LogLevel.Success, $"成功连接 {_targetLabel}");
 
             _binaryMode = false;
+            ResetHandshake();
             _asciiLine.Clear();
             ResetFrameParser();
             _txFrameSeq = 0;
             _readLoopTask = Task.Run(() => ReadLoop(newPort, _sessionCts.Token));
 
-            // Phase 1 握手：设备回 "#HELLO 2" 后切换到二进制帧；旧固件不应答则保持 ASCII。
-            // 重试几次，覆盖蓝牙建链后首包丢失/固件刚好在处理连接状态的窗口。
+            // Phase 1 握手：设备回 "#HELLO 3" 后才切换到二进制帧；版本不为 3 时连接保留，
+            // 但除 #HELLO 外不再发任何命令。重试几次，覆盖蓝牙建链后首包丢失/
+            // 固件刚好在处理连接状态的窗口。
+            CancellationToken sessionToken = _sessionCts.Token;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(60);
-                    for (int attempt = 0; attempt < 3 && !_binaryMode; attempt++)
+                    await Task.Delay(60, sessionToken);
+                    for (int attempt = 0; attempt < 3 && !IsHandshakeSettled; attempt++)
                     {
-                        await SendCommandAsync("#HELLO", _sessionCts.Token);
-                        await Task.Delay(700, _sessionCts.Token);
+                        await SendCommandAsync("#HELLO", sessionToken);
+                        await Task.Delay(700, sessionToken);
                     }
 
-                    // 设备可能已经切到二进制，但 #HELLO 2 的 ASCII 回复丢了；
+                    // 设备可能已经切到二进制，但 "#HELLO 3" 的 ASCII 回复丢了；
                     // 此时 ASCII 重试会被设备当作二进制帧忽略。补发一个二进制
-                    // CMD #HELLO，设备会再次回 ASCII #HELLO 2，从而恢复握手。
-                    for (int attempt = 0; attempt < 2 && !_binaryMode; attempt++)
+                    // CMD #HELLO，设备会再次回 ASCII #HELLO 3，从而恢复握手。
+                    for (int attempt = 0; attempt < 2 && !IsHandshakeSettled; attempt++)
                     {
-                        await SendBinaryHelloProbeAsync(_sessionCts.Token);
-                        await Task.Delay(500, _sessionCts.Token);
+                        await SendBinaryHelloProbeAsync(sessionToken);
+                        await Task.Delay(500, sessionToken);
+                    }
+
+                    // 重试完仍没有应答：只可能是蓝牙首包丢失/设备反应慢，不能当成固件过旧——
+                    // 迟到的 "#HELLO 3" 仍要能正常接收。连接保留、继续只放行 #HELLO，
+                    // 并在后台每隔几秒再握手一轮（交替 ASCII 与二进制探测，覆盖设备已经切到帧模式的情况）。
+                    for (int round = 0; round < 12 && !IsHandshakeSettled; round++)
+                    {
+                        await Task.Delay(5000, sessionToken);
+                        if (IsHandshakeSettled || sessionToken.IsCancellationRequested || State != ConnectionState.Connected)
+                        {
+                            break;
+                        }
+
+                        await SendCommandAsync("#HELLO", sessionToken);
+                        await Task.Delay(700, sessionToken);
+                        if (!IsHandshakeSettled)
+                        {
+                            await SendBinaryHelloProbeAsync(sessionToken);
+                        }
+                    }
+
+                    if (!IsHandshakeSettled &&
+                        !sessionToken.IsCancellationRequested &&
+                        State == ConnectionState.Connected)
+                    {
+                        EmitLog(LogLevel.Warning, "握手超时：设备仍未应答 #HELLO，连接保留；迟到的应答仍会接收，也可以断开后重连");
                     }
                 }
                 catch
@@ -502,19 +578,6 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             });
 
             StartEnhancedProbe();
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(400);
-                }
-                catch
-                {
-                    return;
-                }
-
-                await QueryStateAsync();
-            });
 
             return true;
         }
@@ -547,6 +610,12 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             {
                 int read = port.Read(buffer, 0, buffer.Length);
                 if (read <= 0)
+                {
+                    continue;
+                }
+
+                // 固件被拒后丢弃入站字节：旧固件可能已在发二进制帧，不再当文本解析、也不记进日志
+                if (_firmwareRejected)
                 {
                     continue;
                 }
@@ -648,10 +717,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     {
         if (line.StartsWith("#HELLO", StringComparison.Ordinal))
         {
-            _binaryMode = line.Contains('2');
-            EmitLog(
-                LogLevel.Info,
-                _binaryMode ? "设备支持 Phase 1 二进制帧" : "设备未确认二进制帧，继续使用 ASCII");
+            HandleHelloReply(line);
             return;
         }
 
@@ -696,6 +762,65 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         {
             EmitLog(LogLevel.Info, $"设备回传: {line}");
         }
+    }
+
+    /// <summary>
+    /// 握手应答只认 “#HELLO 3”：版本等于 3 才进入二进制帧模式并补发 #GET。
+    /// 收到了应答但版本不是 3（含无法解析的应答）时连接保留、除 #HELLO 外不再发命令、入站字节丢弃，
+    /// 由界面提示“固件版本过旧，请先升级固件”；完全没有应答不走这里，见连接后的重试循环。
+    /// </summary>
+    private void HandleHelloReply(string line)
+    {
+        string versionText = line["#HELLO".Length..].Trim();
+        bool accepted = versionText.Length is > 0 and <= 3 &&
+                        int.TryParse(versionText, NumberStyles.None, CultureInfo.InvariantCulture, out int version) &&
+                        version == RequiredProtocolVersion;
+        if (!accepted)
+        {
+            string shown = line.Length > 24 ? line[..24] + "…" : line;
+            RejectFirmware($"设备回复 {shown}");
+            return;
+        }
+
+        // 先开二进制再记版本：发送门禁看到版本 3 时，读循环必然已经按帧解析
+        _binaryMode = true;
+        _protocolVersion = RequiredProtocolVersion;
+        EmitLog(LogLevel.Info, "设备支持 Phase 1 二进制帧（协议 v3）");
+
+        // #GET 挪到握手成功之后；读循环不能等 IO 锁，放到线程池去发
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await QueryStateAsync();
+            }
+            catch
+            {
+                // 连接刚好关闭时忽略
+            }
+        });
+    }
+
+    /// <summary>固件被拒（明确收到非 3 的版本号）：每次连接只提示一次，连接保留；没应答不算被拒。</summary>
+    private void RejectFirmware(string detail)
+    {
+        if (_firmwareRejected)
+        {
+            return;
+        }
+
+        _firmwareRejected = true;
+        EmitLog(
+            LogLevel.Warning,
+            $"固件版本过旧，请先升级固件（{detail}，本程序需要协议 v{RequiredProtocolVersion}）；已停止下发指令，连接保留");
+        FirmwareRejected?.Invoke();
+    }
+
+    /// <summary>握手状态归零（版本未知、未被拒）；重新打开串口和断开时都从这里走。</summary>
+    private void ResetHandshake()
+    {
+        _protocolVersion = 0;
+        _firmwareRejected = false;
     }
 
     private void FeedBinary(byte b)
@@ -838,6 +963,13 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
 
     private void HandleStateLine(string line)
     {
+        // 握手确认 v3 之前的状态帧不采纳：固件一连上就会先发一帧 ASCII #STATE，
+        // 版本还没确认时不能据此把界面切到“已就绪”，握手成功后 #GET 马上会补一帧
+        if (!IsProtocolAccepted)
+        {
+            return;
+        }
+
         if (!TryParseState(line, out CoolerDeviceState? state) || state is null)
         {
             EmitLog(LogLevel.Warning, $"无法解析设备状态: {line}");
@@ -868,8 +1000,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         if (!string.Equals(signature, _lastStateSignature, StringComparison.Ordinal))
         {
             _lastStateSignature = signature;
-            string modeText = state.IsManual ? "手动" : $"模式 {state.SlotNumber}";
-            EmitLog(LogLevel.Info, $"设备状态: {modeText} / {state.SlotCount} 个自动槽位 / 当前 {state.Duty}%");
+            EmitLog(LogLevel.Info, $"设备状态: {DescribeState(state)}");
         }
 
         DeviceStateUpdated?.Invoke(state);
@@ -879,6 +1010,13 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     {
         var sb = new StringBuilder();
         sb.Append(state.IsManual ? "M" : state.SlotNumber.ToString(CultureInfo.InvariantCulture));
+        sb.Append("|man").Append(state.ManualDuty);
+        sb.Append("|gear").Append(state.GearNumber);
+        sb.Append("|smart").Append(state.SmartOn ? 1 : 0);
+        sb.Append("|sched").Append(state.SchedOn ? 1 : 0);
+        sb.Append("|ssmart").Append(state.SchedSmart ? 1 : 0);
+        sb.Append("|cal").Append(state.Calibration);
+        sb.Append("|src").Append(state.LastSource);
         sb.Append('|');
         sb.Append(state.SlotCount);
         foreach (CoolerSlotState slot in state.Slots)
@@ -890,6 +1028,49 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         }
 
         return sb.ToString();
+    }
+
+    /// <summary>状态变化日志用：写明基础（槽位 / 挡位 / 手动）、附加（智能、时间表、校准）、输出和来源。</summary>
+    private static string DescribeState(CoolerDeviceState state)
+    {
+        string basis;
+        if (state.IsManual)
+        {
+            basis = state.GearNumber > 0
+                ? $"挡位 {state.GearNumber}（{state.ManualDuty}%）"
+                : $"手动 {state.ManualDuty}%";
+        }
+        else
+        {
+            string slotName = state.SlotNumber >= 1 && state.SlotNumber <= state.Slots.Count
+                ? $" {state.Slots[state.SlotNumber - 1].Name}"
+                : string.Empty;
+            basis = $"槽位 {state.SlotNumber}/{state.SlotCount}{slotName}";
+        }
+
+        var addOns = new List<string>(3);
+        if (state.SmartOn)
+        {
+            addOns.Add("智能调节");
+        }
+
+        if (state.SchedOn)
+        {
+            addOns.Add(state.SchedSmart ? "时间表接管（该时段开智能）" : "时间表接管");
+        }
+
+        if (state.Calibration == 1)
+        {
+            addOns.Add("校准 CALIB");
+        }
+        else if (state.Calibration == 2)
+        {
+            addOns.Add("测底噪 AMBIENT");
+        }
+
+        string addOnText = addOns.Count > 0 ? string.Join(" + ", addOns) : "无";
+        string source = state.LastSource == 'k' ? "设备按键" : "电脑";
+        return $"基础 {basis} · 附加 {addOnText} · 输出 {state.Duty}% · 来源 {source}";
     }
 
     private static bool TryParseState(string line, out CoolerDeviceState? state)
@@ -917,6 +1098,43 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         if (!map.TryGetValue("duty", out string? dutyText) ||
             !int.TryParse(dutyText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int duty) ||
             duty is < 0 or > 100)
+        {
+            return false;
+        }
+
+        // 协议 v3 新增字段：缺失或越界都按解析失败处理，整帧丢弃
+        if (!map.TryGetValue("man", out string? manText) ||
+            !int.TryParse(manText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int manualDuty) ||
+            manualDuty is < 0 or > 100)
+        {
+            return false;
+        }
+
+        if (!map.TryGetValue("gear", out string? gearText) ||
+            !int.TryParse(gearText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int gearNumber) ||
+            gearNumber < 0 ||
+            gearNumber > NameRules.MaxGears)
+        {
+            return false;
+        }
+
+        if (!TryParseFlag(map, "smart", out bool smartOn) ||
+            !TryParseFlag(map, "sched", out bool schedOn) ||
+            !TryParseFlag(map, "ssmart", out bool schedSmart))
+        {
+            return false;
+        }
+
+        if (!map.TryGetValue("cal", out string? calText) ||
+            !int.TryParse(calText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int calibration) ||
+            calibration < 0 ||
+            calibration > 2)
+        {
+            return false;
+        }
+
+        if (!map.TryGetValue("src", out string? srcText) ||
+            (srcText != "p" && srcText != "k"))
         {
             return false;
         }
@@ -974,12 +1192,34 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             SlotCount = slotCount,
             Slots = slots!,
             Duty = duty,
+            ManualDuty = manualDuty,
+            GearNumber = gearNumber,
+            SmartOn = smartOn,
+            SchedOn = schedOn,
+            SchedSmart = schedSmart,
+            Calibration = calibration,
+            LastSource = srcText![0],
             FrequencyHz = freq,
             PeriodSeconds = period,
             OffDuty = offDuty,
             PcConnected = pcConnected,
             UpdatedAt = DateTime.Now
         };
+        return true;
+    }
+
+    /// <summary>只接受 0 或 1 的开关位。</summary>
+    private static bool TryParseFlag(Dictionary<string, string> map, string key, out bool value)
+    {
+        value = false;
+        if (!map.TryGetValue(key, out string? text) ||
+            !int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int flag) ||
+            flag is not (0 or 1))
+        {
+            return false;
+        }
+
+        value = flag == 1;
         return true;
     }
 
@@ -1158,6 +1398,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         LastDeviceState = null;
         _seenState = false;
         _lastStateSignature = null;
+        ResetHandshake();
         CancelEnhancedProbe();
         CancelHeartbeat();
         if (wasEnhanced)

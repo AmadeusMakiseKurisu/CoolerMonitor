@@ -8,7 +8,7 @@ public enum ScheduleTargetKind
     Gear
 }
 
-/// <summary>时间表/智能基准下拉项的键值与显示文本。</summary>
+/// <summary>时间表行目标下拉项的键值与显示文本。</summary>
 public sealed record ScheduleTargetOption(string Key, string Display);
 
 /// <summary>时间表目标键：S1–S8 = 自动槽位，G1–G8 = 手动挡位。</summary>
@@ -65,7 +65,8 @@ public static class ScheduleTarget
             {
                 SlotAssignment slot = library.Slots[number - 1];
                 CurveProfile? profile = library.GetProfile(slot.ProfileId);
-                return profile is null
+                // 槽位名和曲线名相同时只显示一次，避免“QUIET（QUIET）”
+                return profile is null || string.Equals(profile.Name, slot.Name, StringComparison.Ordinal)
                     ? $"槽位 {number} · {slot.Name}"
                     : $"槽位 {number} · {slot.Name}（{profile.Name}）";
             }

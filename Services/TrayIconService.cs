@@ -17,8 +17,13 @@ public sealed class TrayIconService : IDisposable
     private readonly ToolStripMenuItem _connectMenuItem;
     private readonly ToolStripMenuItem _pauseMenuItem;
     private readonly Icon _defaultIcon;
+    private readonly System.Windows.Forms.Timer _flashTimer = new() { Interval = 500 };
     private Icon? _dynamicIcon;
+    private Icon? _flashIcon;
+    private Icon? _shownIcon;
     private string? _lastBadgeKey;
+    private bool _isFlashing;
+    private bool _flashOn;
     private bool _disposed;
 
     public event Action? OpenRequested;
@@ -67,8 +72,71 @@ public sealed class TrayIconService : IDisposable
             }
         };
         _notifyIcon.DoubleClick += (_, _) => OpenRequested?.Invoke();
+
+        // 闪动用自己的定时器，不掺进 UpdateState：UpdateState 会被 5Hz 的转速刷新频繁调用
+        _flashTimer.Tick += (_, _) => OnFlashTick();
+        _shownIcon = _defaultIcon;
     }
 
+    /// <summary>
+    /// 托盘图标开始闪动（主界面最小化或收在托盘、又有设备端操作的通知时由主窗口调用）。
+    /// 独立于 UpdateState 的定时器，约 2Hz 在主图标和一个红点图标之间切换。
+    /// </summary>
+    public void StartFlashing()
+    {
+        if (_disposed || _isFlashing)
+        {
+            return;
+        }
+
+        _isFlashing = true;
+        _flashOn = false;
+        _flashIcon ??= RenderAttentionIcon();
+        _flashTimer.Start();
+    }
+
+    /// <summary>停止托盘闪动并恢复成当前的正常图标。</summary>
+    public void StopFlashing()
+    {
+        if (!_isFlashing && !_flashTimer.Enabled)
+        {
+            return;
+        }
+
+        _isFlashing = false;
+        _flashOn = false;
+        _flashTimer.Stop();
+        if (!_disposed)
+        {
+            _notifyIcon.Icon = _shownIcon ?? _defaultIcon;
+        }
+    }
+
+    private void OnFlashTick()
+    {
+        if (_disposed || !_isFlashing)
+        {
+            return;
+        }
+
+        _flashOn = !_flashOn;
+        _notifyIcon.Icon = _flashOn ? _flashIcon! : (_shownIcon ?? _defaultIcon);
+    }
+
+    /// <summary>替换托盘图标；闪动期间不打断当前帧，由闪动定时器接着切。</summary>
+    private void ApplyTrayIcon(Icon icon)
+    {
+        _shownIcon = icon;
+        if (!_isFlashing || !_flashOn)
+        {
+            _notifyIcon.Icon = icon;
+        }
+    }
+
+    /// <summary>
+    /// 刷新托盘悬停文字和图标。modeName 是与 OLED 一致的紧凑写法（2/3 BALANCED+、SCHED+、GEAR、MANUAL），
+    /// 由主窗口的“基础 + 附加”共用拼法给出；悬停文字总长不超过 63 字符。
+    /// </summary>
     public void UpdateState(
         float? cpuTemp,
         float? gpuTemp,
@@ -87,13 +155,12 @@ public sealed class TrayIconService : IDisposable
 
         string cpuStr = cpuTemp.HasValue ? $"{cpuTemp.Value:F0}°C" : "--";
         string gpuStr = gpuTemp.HasValue ? $"{gpuTemp.Value:F0}°C" : "--";
+        string modePart = string.IsNullOrWhiteSpace(modeName) ? string.Empty : $" · {modeName}";
         string fanLine;
         if (dutyCycle.HasValue)
         {
             string rpmPart = rpm.HasValue ? $" {rpm.Value}RPM" : string.Empty;
-            fanLine = string.IsNullOrWhiteSpace(modeName)
-                ? $"风扇转速 {dutyCycle.Value}%{rpmPart}"
-                : $"风扇转速 {dutyCycle.Value}%{rpmPart} · {modeName}";
+            fanLine = $"风扇转速 {dutyCycle.Value}%{rpmPart}";
         }
         else
         {
@@ -112,12 +179,31 @@ public sealed class TrayIconService : IDisposable
             stateStr = $"{stateStr} (已暂停)";
         }
 
-        // 三行清晰排版，风扇转速单独一行；WinForms NotifyIcon.Text 上限 63 字符，严格保护防越界
-        string tip = $"CPU {cpuStr} | GPU {gpuStr}\n{fanLine}\n{stateStr}";
-        if (tip.Length > 63)
+        // 三行清晰排版，风扇转速单独一行。WinForms NotifyIcon.Text 上限 63 字符：
+        // 温度行和连接状态行优先保留，放不下就先去掉模式，再截风扇行
+        string head = $"CPU {cpuStr} | GPU {gpuStr}\n";
+        string tail = $"\n{stateStr}";
+        int room = 63 - head.Length - tail.Length;
+        string tip;
+        if (room > 0)
         {
-            tip = tip[..63];
+            string fanRoom = fanLine.Length + modePart.Length <= room
+                ? fanLine + modePart
+                : fanLine.Length <= room
+                    ? fanLine
+                    : fanLine[..room];
+            tip = head + fanRoom + tail;
         }
+        else
+        {
+            // 端口名异常长时退回整体截断
+            tip = $"{head}{fanLine}{modePart}{tail}";
+            if (tip.Length > 63)
+            {
+                tip = tip[..63];
+            }
+        }
+
         _notifyIcon.Text = tip;
 
         _connectMenuItem.Text = connState is ConnectionState.Connected or ConnectionState.Connecting or ConnectionState.Reconnecting
@@ -130,7 +216,7 @@ public sealed class TrayIconService : IDisposable
         {
             if (_lastBadgeKey != "DEFAULT")
             {
-                _notifyIcon.Icon = _defaultIcon;
+                ApplyTrayIcon(_defaultIcon);
                 _dynamicIcon?.Dispose();
                 _dynamicIcon = null;
                 _lastBadgeKey = "DEFAULT";
@@ -170,9 +256,57 @@ public sealed class TrayIconService : IDisposable
         Icon newIcon = RenderTemperatureBadgeIcon(badgeText, topColor, bottomColor, isOnline);
         Icon? oldDynamic = _dynamicIcon;
         _dynamicIcon = newIcon;
-        _notifyIcon.Icon = newIcon;
+        ApplyTrayIcon(newIcon);
         oldDynamic?.Dispose();
         _lastBadgeKey = key;
+    }
+
+    /// <summary>闪动用的图标：与正常图标同形状，换成正红底色，看一眼就知道要点开。</summary>
+    private static Icon RenderAttentionIcon()
+    {
+        using var bmp = new Bitmap(32, 32);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.HighQuality;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        g.Clear(Color.Transparent);
+
+        float pad = 1.6f;
+        float box = 32f - pad * 2f;
+        float rad = box * 0.24f;
+        using (var path = CreateRoundedRect(pad, pad, box, box, rad))
+        {
+            using (var bgBrush = new LinearGradientBrush(
+                new PointF(pad, pad),
+                new PointF(pad + box, pad + box),
+                Color.FromArgb(248, 113, 113),
+                Color.FromArgb(220, 38, 38)))
+            {
+                g.FillPath(bgBrush, path);
+            }
+
+            using var rimPen = new Pen(Color.FromArgb(90, 255, 255, 255), 1.0f);
+            g.DrawPath(rimPen, path);
+        }
+
+        using var font = new Font("Segoe UI", 18f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var textBrush = new SolidBrush(Color.White);
+        using var sf = new StringFormat
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center
+        };
+        g.DrawString("!", font, textBrush, new RectangleF(0f, 1f, 32f, 30f), sf);
+
+        IntPtr hIcon = bmp.GetHicon();
+        try
+        {
+            using Icon temp = Icon.FromHandle(hIcon);
+            return (Icon)temp.Clone();
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
     }
 
     private static Icon RenderTemperatureBadgeIcon(string text, Color topColor, Color bottomColor, bool isOnline)
@@ -272,8 +406,11 @@ public sealed class TrayIconService : IDisposable
             return;
         }
         _disposed = true;
+        _flashTimer.Stop();
+        _flashTimer.Dispose();
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
+        _flashIcon?.Dispose();
         _dynamicIcon?.Dispose();
         _defaultIcon.Dispose();
     }

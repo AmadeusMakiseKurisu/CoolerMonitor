@@ -26,6 +26,21 @@
     <SolidColorBrush x:Key="DividerBrush" Color="#E2E8F0" />
     <SolidColorBrush x:Key="WindowOuterBorderBrush" Color="#CBD5E1" />
 
+    <!-- 模式行分段：常规蓝色系（没点亮浅蓝底 / 点亮主题蓝实底） -->
+    <SolidColorBrush x:Key="SegmentIdleBrush" Color="#DCECFA" />
+    <SolidColorBrush x:Key="SegmentIdleBorderBrush" Color="#B7D6F1" />
+    <SolidColorBrush x:Key="SegmentIdleTextBrush" Color="#1E3A5F" />
+    <SolidColorBrush x:Key="SegmentHoverBrush" Color="#CBE2F7" />
+    <SolidColorBrush x:Key="SegmentOnBrush" Color="#66CCFF" />
+    <SolidColorBrush x:Key="SegmentOnTextBrush" Color="#062133" />
+    <!-- 模式行分段：时间表接管中整行换成的橘色系 -->
+    <SolidColorBrush x:Key="SegmentTakeoverIdleBrush" Color="#FDEBCB" />
+    <SolidColorBrush x:Key="SegmentTakeoverBorderBrush" Color="#F2C577" />
+    <SolidColorBrush x:Key="SegmentTakeoverIdleTextBrush" Color="#6B430C" />
+    <SolidColorBrush x:Key="SegmentTakeoverHoverBrush" Color="#FBDFAC" />
+    <SolidColorBrush x:Key="SegmentTakeoverOnBrush" Color="#F59E0B" />
+    <SolidColorBrush x:Key="SegmentTakeoverOnTextBrush" Color="#1A1206" />
+
     <!-- 细滚动条：常态接近背景，悬停/拖动才明显 -->
     <SolidColorBrush x:Key="ScrollBarThumbBrush" Color="#1F000000" />
     <SolidColorBrush x:Key="ScrollBarThumbHoverBrush" Color="#33000000" />

@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 namespace CoolerMonitor.Models;
 
 /// <summary>
-/// 时间表条目：星期 + 开始/结束时间 + 目标（自动槽位或手动挡位）+ 启用。
+/// 时间表条目：星期 + 开始/结束时间 + 目标（自动槽位或手动挡位）+ 启用 + 该时段自己的智能开关与配置。
 /// 时间存为 "HH:mm" 字符串，便于手改 profiles.json；跨午夜由 Start &gt; End 表示。
 /// </summary>
 public sealed class ScheduleEntry : INotifyPropertyChanged
@@ -18,6 +18,9 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
     private string _startText = "08:00";
     private string _endText = "18:00";
     private string _target = "S1";
+    private bool _smartEnabled;
+    private SmartControlSettings? _smartConfig;
+    private bool _targetMissing;
     private bool _mon = true;
     private bool _tue = true;
     private bool _wed = true;
@@ -68,6 +71,53 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
             if (Set(ref _target, value ?? string.Empty))
             {
                 OnPropertyChanged(nameof(TargetText));
+                OnPropertyChanged(nameof(TargetDisplayKey));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 时间表行目标下拉框用的键。目标被删后加一个“!”后缀：下拉框里显示成“槽位 2（已删除）”这样的占位项，
+    /// 不会把同序号的新槽位/挡位当成这一行还在用的目标。
+    /// </summary>
+    [JsonIgnore]
+    public string TargetDisplayKey => _targetMissing ? _target + MissingTargetSuffix : _target;
+
+    /// <summary>占位项键的后缀；带它的键不是合法的目标键，TryParse 会拒绝。</summary>
+    public const string MissingTargetSuffix = "!";
+
+    /// <summary>该时段是否开智能；旧文件没有这个键时读出来是关。开关本身只由这一位决定。</summary>
+    public bool SmartEnabled
+    {
+        get => _smartEnabled;
+        set => Set(ref _smartEnabled, value);
+    }
+
+    /// <summary>
+    /// 该时段自己的智能配置：首次打开智能时复制一份当时的全局设置，之后两者互不影响。
+    /// 没开过智能时为 null；其中的 Enabled 不用，开关看 SmartEnabled。
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SmartControlSettings? SmartConfig
+    {
+        get => _smartConfig;
+        set => Set(ref _smartConfig, value);
+    }
+
+    /// <summary>
+    /// 持久化标记：目标槽位或挡位已被删除。保留原目标键，不改指其它目标；
+    /// 用户在这一行重新选目标时清除。
+    /// </summary>
+    public bool TargetMissing
+    {
+        get => _targetMissing;
+        set
+        {
+            if (Set(ref _targetMissing, value))
+            {
+                OnPropertyChanged(nameof(TargetDisplayKey));
+                OnPropertyChanged(nameof(TargetText));
+                OnPropertyChanged(nameof(SummaryText));
             }
         }
     }
@@ -202,13 +252,14 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
         }
     }
 
+    /// <summary>目标的通用描述（不带槽位/挡位名称）；目标已被删除时带上“（已删除）”。</summary>
     [JsonIgnore]
-    public string TargetText => ScheduleTarget.Describe(_target, null);
+    public string TargetText => ScheduleTarget.Describe(_target, null) + (_targetMissing ? "（已删除）" : string.Empty);
 
     [JsonIgnore]
     public string SummaryText => $"{DaysText} · {WindowText} · {TargetText}";
 
-    /// <summary>界面状态列：生效中 / 待应用 / —。</summary>
+    /// <summary>界面状态列：接管中 / 已让出 / 目标已删除 / 待应用 / 应生效 / —。</summary>
     [JsonIgnore]
     public string StatusText
     {
@@ -361,7 +412,10 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
             Thu = Thu,
             Fri = Fri,
             Sat = Sat,
-            Sun = Sun
+            Sun = Sun,
+            SmartEnabled = SmartEnabled,
+            SmartConfig = SmartConfig?.Clone(),
+            TargetMissing = TargetMissing
         };
     }
 

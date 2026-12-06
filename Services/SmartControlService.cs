@@ -5,7 +5,7 @@ namespace CoolerMonitor.Services;
 
 /// <summary>
 /// 智能温控计算器（纯 PC 端）：中值尖峰过滤 → 死区/策略增益 → 学习偏移 → 升降速限制。
-/// 设备端不改动，输出占空比仍由 #DUTY 下发，设备自身继续 2%/s 平滑。
+/// 输出占空比由 #DUTY 直控下发，设备立即执行，所以升降速只靠这里限制。
 /// </summary>
 public sealed class SmartControlEngine
 {
@@ -25,6 +25,18 @@ public sealed class SmartControlEngine
     {
         _lastEvaluate = DateTime.MinValue;
         _lastOutput = null;
+    }
+
+    /// <summary>
+    /// 限速续算的起点：输出从 startDuty 接着算，第一拍的时间差按 firstStepSeconds（一个采样周期）计，
+    /// 所以第一拍只受这一个周期的升降速限额约束。只写 _lastOutput 和 _lastEvaluate：
+    /// 尖峰过滤样本和学习偏移都保留，引擎不复位。
+    /// </summary>
+    public void ResumeFrom(int startDuty, double firstStepSeconds)
+    {
+        double seconds = double.IsFinite(firstStepSeconds) ? Math.Clamp(firstStepSeconds, 0.2, 30) : 1;
+        _lastOutput = Math.Clamp(startDuty, 0, 100);
+        _lastEvaluate = DateTime.Now - TimeSpan.FromSeconds(seconds);
     }
 
     public SmartDecision Evaluate(

@@ -30,8 +30,8 @@ public static class SmartStrategyInfo
 }
 
 /// <summary>
-/// 智能调节设置。全部字段都会随 profiles.json（v3）持久化；
-/// 设备端不做改动，PC 计算出的占空比仍按 #DUTY 下发，设备侧继续 2%/s 平滑。
+/// 智能调节设置。全局的一份和每个时间表时段自己的一份都是这个类型，随 profiles.json（v3）持久化；
+/// PC 算出的占空比经 #DUTY 直控下发，设备立即执行，升降速只由 PC 端的限额约束。
 /// </summary>
 public sealed class SmartControlSettings : INotifyPropertyChanged
 {
@@ -51,10 +51,8 @@ public sealed class SmartControlSettings : INotifyPropertyChanged
     private bool _learningEnabled = true;
     private double _learningOffsetPercent;
     private bool _noiseAwareEnabled = true;
-    private int _baseSlotNumber;
-    private int _baseGearNumber;
 
-    /// <summary>启用后 PC 接管为手动模式，按温控结果持续下发 #DUTY。</summary>
+    /// <summary>全局智能开关：开启后 PC 在设备当前的基础之上按温控结果持续下发 #DUTY。时段配置里的这一位不用，开关看 ScheduleEntry.SmartEnabled。</summary>
     public bool Enabled
     {
         get => _enabled;
@@ -101,7 +99,7 @@ public sealed class SmartControlSettings : INotifyPropertyChanged
         set => Set(ref _spikeFilterSamples, Math.Clamp(value, 0, 9));
     }
 
-    /// <summary>升速上限（占空比 %/s，PC 端限制；设备端仍有 2%/s 平滑）。</summary>
+    /// <summary>升速上限（占空比 %/s），只由 PC 端限制。</summary>
     public double MaxRisePercentPerSecond
     {
         get => _maxRisePercentPerSecond;
@@ -152,20 +150,6 @@ public sealed class SmartControlSettings : INotifyPropertyChanged
         set => Set(ref _noiseAwareEnabled, value);
     }
 
-    /// <summary>调节基准槽位：0 = 跟随当前生效槽位，1–8 = 固定槽位。</summary>
-    public int BaseSlotNumber
-    {
-        get => _baseSlotNumber;
-        set => Set(ref _baseSlotNumber, Math.Clamp(value, 0, NameRules.MaxSlots));
-    }
-
-    /// <summary>调节基准挡位：0 = 不使用挡位，1–8 = 以挡位占空比作为基准。</summary>
-    public int BaseGearNumber
-    {
-        get => _baseGearNumber;
-        set => Set(ref _baseGearNumber, Math.Clamp(value, 0, NameRules.MaxGears));
-    }
-
     [System.Text.Json.Serialization.JsonIgnore]
     public string StrategyText => SmartStrategyInfo.DisplayName(_strategy);
 
@@ -188,12 +172,28 @@ public sealed class SmartControlSettings : INotifyPropertyChanged
         MaxFallPercentPerSecond = _maxFallPercentPerSecond <= 0 ? 4 : _maxFallPercentPerSecond;
         LearningOffsetPercent = _learningOffsetPercent;
         SpikeFilterSamples = _spikeFilterSamples;
-        BaseSlotNumber = _baseSlotNumber;
-        BaseGearNumber = _baseGearNumber;
         if (!Enum.IsDefined(_strategy))
         {
             Strategy = SmartStrategy.Balanced;
         }
+    }
+
+    /// <summary>深拷贝全部持久化字段：时间表条目首次开启智能时用它复制一份全局设置，之后两者互不影响。</summary>
+    public SmartControlSettings Clone()
+    {
+        return new SmartControlSettings
+        {
+            Enabled = _enabled,
+            TargetTemperatureC = _targetTemperatureC,
+            Strategy = _strategy,
+            HysteresisC = _hysteresisC,
+            SpikeFilterSamples = _spikeFilterSamples,
+            MaxRisePercentPerSecond = _maxRisePercentPerSecond,
+            MaxFallPercentPerSecond = _maxFallPercentPerSecond,
+            LearningEnabled = _learningEnabled,
+            LearningOffsetPercent = _learningOffsetPercent,
+            NoiseAwareEnabled = _noiseAwareEnabled
+        };
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;

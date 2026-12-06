@@ -139,4 +139,7 @@ public sealed class AppSettings
 
     /// <summary>上次选择的录音设备 ID，重新启动后优先恢复。</summary>
     public string NoiseMicrophoneId { get; set; } = string.Empty;
+
+    /// <summary>监控页“智能风速”条的光点动效；旧配置没有这个键时默认开启。</summary>
+    public bool SmartSpeedAnimation { get; set; } = true;
 }

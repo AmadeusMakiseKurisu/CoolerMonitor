@@ -1,12 +1,18 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shell;
 using System.Windows.Threading;
 using CoolerMonitor.Controls;
 using CoolerMonitor.Models;
@@ -38,13 +44,18 @@ public partial class MainWindow : Window
 
     private float? _lastCpuTemp;
     private float? _lastGpuTemp;
-    private int? _lastDutyCycle;
-    private int? _lastRpm;
+    private int? _actualDutyCycle;   // 设备上报的实际输出（只有设备状态/回传会更新）
+    private int? _actualRpm;         // 由实际输出换算的转速
     private bool _isPaused;
     private bool _isInitializing = true;
     private bool _isExiting;
     private readonly bool _skipAutoConnect;
     private readonly bool _exitOnClose;
+    private double _normalMaxWidth = double.PositiveInfinity;   // 还原时恢复的最大尺寸（工作区减 4）
+    private double _normalMaxHeight = double.PositiveInfinity;
+    private WindowState _lastNonMinimizedState = WindowState.Normal;  // 从托盘/最小化恢复时回到这个状态
+    private bool _maximizeReapplyPending;   // 已排定一次“还原再最大化”的补应用，避免连环触发
+    private bool _isStateTransitioning;     // 最大化/还原的过渡期间为 true，期间不做工作区钳制
 
     private CoolerDeviceState? _deviceState;
     private bool _isEnhanced;
@@ -81,27 +92,79 @@ public partial class MainWindow : Window
     private AdornerLayer? _slotDragLayer;
     private ListBoxItem? _slotDragRowElement;
 
+    // 挡位拖动排序
+    private GearProfile? _dragGear;
+    private Point _gearDragStartPoint;
+    private Point _gearDragGrabOffset;
+    private bool _gearDragActive;
+    private List<GearProfile>? _gearDragOriginalOrder;
+    private RowDragAdorner? _gearDragAdorner;
+    private AdornerLayer? _gearDragLayer;
+    private FrameworkElement? _gearDragRowElement;
+
     // 智能调节与时间表（PC 端计算，profiles.json v3 持久化）
     private readonly SmartControlEngine _smartEngine = new();
     private readonly DispatcherTimer _scheduleTimer = new() { Interval = TimeSpan.FromSeconds(10) };
     private readonly DispatcherTimer _slotsSyncTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
     private readonly DispatcherTimer _librarySaveTimer = new() { Interval = TimeSpan.FromMilliseconds(900) };
+    private bool _libraryPersistDeferred;   // 拖动期间被推迟的轻量保存
     private string? _pendingSlotsSyncReason;
     private string? _lastAutoSlotsCommand;
     private int? _pendingModeAfterSlotsSync;
     private bool _smartUiLoading = true;
     private bool _scheduleUiLoading = true;
-    private bool _smartModeArmed;
-    private int _smartBaseSlot;
     private int? _lastSmartSentDuty;
     private SmartDecision? _lastSmartDecision;
-    private string? _appliedScheduleKey;
-    private string _scheduleTargetsSignature = string.Empty;
-    private ScheduleEntry? _pendingScheduleEntry;
+    private bool _baseDutyDragging;      // 基准风速条拖动中：采样循环跳过智能计算，设备保持当前风速
+    private bool? _smartVisualOverride;  // 点 AUTO 后先按“即将生效”显示；设备回显匹配或超时后清掉
+    private DateTime _smartVisualOverrideUntil = DateTime.MinValue;
+
+    // 时间表接管的运行态（只在内存里）：设备自己不记时段，重连后由电脑按开关和时间表重新下发
+    private ScheduleOccurrence? _scheduleOccurrence;                  // 当前接管的时段；null 表示没在接管
+    private string? _appliedScheduleKey;                              // 已下发时段的键，时间表页的“生效中”用它判断
+    private ScheduleEntry? _pendingScheduleEntry;                     // 设备未就绪时记下的待接管时段
     private bool _scheduleApplying;
-    private RestoreMode? _restoreMode;
-    private RestoreMode? _pendingRestoreMode;
-    private string _pendingRestoreReason = string.Empty;
+    private bool _scheduleChainActive;                                // 连续接管：从第一个时段开始到最后一个结束
+    private bool _preScheduleSmart;                                   // 接管前的智能开关，退出时按它恢复
+    private DateTime _scheduleExitInFlightUntil = DateTime.MinValue;  // 电脑已发退出命令、等设备回显的窗口
+    private readonly HashSet<string> _scheduleYieldKeys = [];         // 本窗口已让出的时段（时段 Id + 窗口开始时间）
+    private bool _deviceSessionReconciled = true;                     // 连上后收到首帧 #STATE 时对账
+    private int _controlCommandsInFlight;                             // 在途的电脑控制命令条数
+    private DateTime _lastControlCommandAt = DateTime.MinValue;       // 最近一条控制命令发出的时间
+    private string? _lastControlCommand;                              // 最近一条控制命令
+    private DeviceFrameMark? _previousDeviceFrame;                    // 上一帧的基础/接管/校准字段，用来识别设备端操作
+    private string _scheduleTargetsSignature = string.Empty;
+    private GearResync? _pendingGearResync;                         // 挡位列表变动后欠设备的一次 #BASE（E8），接管中或没连上时先记着
+    private int _gearResyncAttempts;                                // 这一次补发已经试了几次
+    private bool _gearResyncInFlight;                               // 正在发，避免每帧状态到来时重复发
+    private int _deviceSmartOffFrames;                              // 设备连续上报 smart=0 的帧数：电脑超时离线被设备结束智能后补发 #SMART 1 用
+    private bool _deviceSmartResendTried;                           // 这一轮已经补发过一次 #SMART 1，不再反复补发
+    private bool _deviceSmartResendWarned;                          // 补发后设备仍报 smart=0 的警告只记一条
+    private bool _deviceSmartResendBusy;                            // 正在补发，状态帧密集到来时不重复发也不急着告警
+
+    // 通知与监控页的两条风速
+    private readonly NotificationCenter _notifications = new();
+    private const double SmartSpeedRowHeight = 24;                  // 智能风速行展开后的高度
+    private bool _smartSpeedRowShown;                               // 智能风速行当前是否展开
+
+    /// <summary>识别设备端操作要比较的字段：基础（模式、手动风速、挡位）、时间表接管和校准。</summary>
+    private readonly record struct DeviceFrameMark(
+        bool IsManual,
+        int SlotNumber,
+        int ManualDuty,
+        int GearNumber,
+        bool SchedOn,
+        int Calibration)
+    {
+        public static DeviceFrameMark Of(CoolerDeviceState state) =>
+            new(state.IsManual, state.SlotNumber, state.ManualDuty, state.GearNumber, state.SchedOn, state.Calibration);
+    }
+
+    /// <summary>
+    /// 挡位列表变动后设备该怎么改记它记住的挡位序号（E8）：OldGearNo 是设备此刻上报的序号，NewGearNo 是改记后的序号
+    /// （0 表示改成自定义手动），Duty 是当时的基准风速；AfterGearNo 大于 0 表示前一条补发已经生效时设备也可能停在那个序号上。
+    /// </summary>
+    private readonly record struct GearResync(int OldGearNo, int NewGearNo, int Duty, int AfterGearNo = 0);
 
     // 页面右上角按钮的操作结果提示（几秒后自动隐藏）
     private readonly DispatcherTimer _headerFeedbackTimer = new() { Interval = TimeSpan.FromSeconds(4) };
@@ -117,15 +180,48 @@ public partial class MainWindow : Window
     private bool _noiseUiLoading = true;
     private int _noiseSettleSeconds = 6;
     private int _noiseSampleSeconds = 3;
+    private bool _noiseTakeoverActive;      // #CAL 已被设备确认，结束时才需要发 #CAL 0
+    private bool _noiseDirectBefore;        // 校准前设备处于智能或时间表直控
+    private int _noiseOutputBefore;         // 校准前的实际输出
 
     private static readonly int[] NoiseStepDuties = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+
+    // 设备端操作的识别与通知
+    /// <summary>「当前没有生效中的时段」在两处提示，用同一个合并键；其余提示的合并键写在调用处。</summary>
+    private const string NoPeriodNoticeKey = "no-period";
+    private const string ReconcileSource = "连接对账";
+    /// <summary>退出命令发出后给设备回显留的窗口：超过它仍未收到 sched=0 就不再算在途。</summary>
+    private static readonly TimeSpan ScheduleExitEchoWindow = TimeSpan.FromSeconds(3);
+    /// <summary>电脑刚发过会改基础、接管或校准的指令：这段时间里设备的状态变化不算设备端操作。</summary>
+    private static readonly TimeSpan ControlCommandEchoWindow = TimeSpan.FromMilliseconds(1500);
+    /// <summary>设备连续上报 smart=0 达到这个帧数才补发 #SMART 1：单帧可能是离线结束瞬间的回显，两帧才算稳定。</summary>
+    private const int DeviceSmartResendFrames = 2;
+
+    // 模式行
+    /// <summary>每段文字的最大宽度，超过省略，全名放在悬停提示里。</summary>
+    private const double ModeSegmentTextMaxWidth = 110;
+    private const string ModeTagSlot = "slot:";
+    private const string ModeTagGear = "gear:";
+    private const string ModeTagManual = "manual";
+    private const string ModeTagAuto = "auto";
+    private const string ModeTagSched = "sched";
+    /// <summary>模式行配色用的画刷键：接管中在面板资源里换成同序号的橘色系画刷。</summary>
+    private static readonly string[] ModeRowBrushKeys =
+    [
+        "SegmentIdleBrush", "SegmentIdleBorderBrush", "SegmentIdleTextBrush", "SegmentHoverBrush", "SegmentOnBrush", "SegmentOnTextBrush"
+    ];
+    private static readonly string[] ModeRowTakeoverBrushKeys =
+    [
+        "SegmentTakeoverIdleBrush", "SegmentTakeoverBorderBrush", "SegmentTakeoverIdleTextBrush",
+        "SegmentTakeoverHoverBrush", "SegmentTakeoverOnBrush", "SegmentTakeoverOnTextBrush"
+    ];
 
     public string AppVersionText => AppInfo.DisplayVersion;
 
     public string AppTitleWithVersion => $"压风式散热器助手 {AppVersionText}";
 
     public string ScheduleSubtitleText =>
-        $"按星期与时段切换曲线槽位或手动挡位；支持跨午夜，设备离线时只记录待应用；最多 {ScheduleEntry.MaxEntries} 条。";
+        $"按星期与时段接管设备基础，目标可以是自动槽位或手动挡位；每个时段可单独开智能（首次打开时复制一份全局配置，参数在该时段接管中修改）；支持跨午夜，设备离线时只记录待应用；最多 {ScheduleEntry.MaxEntries} 条。";
 
     public string ScheduleAddToolTip => $"最多 {ScheduleEntry.MaxEntries} 条时段";
 
@@ -141,8 +237,6 @@ public partial class MainWindow : Window
 
     public ObservableCollection<ScheduleTargetOption> ScheduleTargets { get; } = [];
 
-    private sealed record RestoreMode(bool IsManual, int SlotNumber, int Duty);
-
     public MainWindow(AppSettings settings, bool startHidden, bool skipAutoConnect = false, string initialPage = "Monitor", bool exitOnClose = false)
     {
         _settings = settings;
@@ -154,13 +248,26 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = this;
         Loaded += MainWindow_Loaded;
+
+        // 通知：铃铛红点跟随未读状态；面板直接绑定本次运行的通知列表
+        _notifications.UnreadChanged += (_, _) => NotificationBell.HasUnread = _notifications.HasUnread;
+        NotificationFlyout.ItemsSource = _notifications.Items;
+        StateChanged += (_, _) =>
+        {
+            UpdateWindowStateUi();
+            OnMainWindowVisibilityChanged();
+        };
+        IsVisibleChanged += (_, _) => OnMainWindowVisibilityChanged();
+        Activated += (_, _) => StopAttentionFlash();
+        PreviewKeyDown += MainWindow_PreviewKeyDown;
+        PreviewMouseDown += MainWindow_PreviewMouseDown;
         _library.Smart.PropertyChanged += (_, _) => UpdateSmartUi();
 
         _curveDeleteTimer.Tick += (_, _) => DisarmCurveDelete();
         _librarySaveTimer.Tick += (_, _) =>
         {
             _librarySaveTimer.Stop();
-            CurveLibraryStore.SaveLight(_library);
+            SaveLibraryLight();
         };
         _scheduleTimer.Tick += async (_, _) => await EvaluateScheduleAsync();
         _slotsSyncTimer.Tick += async (_, _) =>
@@ -300,15 +407,14 @@ public partial class MainWindow : Window
 
         if (page == "Smart")
         {
-            RebuildScheduleTargets();
-            RebuildSmartBaseCombo();
+            // 进入智能页：参数控件重新装载为当前生效配置（接管中是该时段的，否则是全局的）
+            LoadSmartControls();
             UpdateSmartUi();
         }
 
         if (page == "Schedule")
         {
             RebuildScheduleTargets();
-            RebuildSmartBaseCombo();
             UpdateScheduleUi();
         }
 
@@ -354,6 +460,11 @@ public partial class MainWindow : Window
             Dispatcher.InvokeAsync(() => SetEnhancedProtocol(enhanced));
         };
 
+        _serialClient.FirmwareRejected += () =>
+        {
+            Dispatcher.InvokeAsync(() => OnFirmwareRejected());
+        };
+
         _serialClient.LogEmitted += (level, msg) =>
         {
             Dispatcher.InvokeAsync(() => AppendLog(level, msg));
@@ -367,7 +478,7 @@ public partial class MainWindow : Window
 
     private void ApplySettingsToUi()
     {
-        ThemeIconText.Text = _settings.IsDarkTheme ? "☀" : "🌙";
+        UpdateThemeIcon();
         _noiseSettleSeconds = Math.Clamp(_settings.NoiseSettleSeconds, 3, 20);
         _noiseSampleSeconds = Math.Clamp(_settings.NoiseSampleSeconds, 2, 10);
 
@@ -378,6 +489,9 @@ public partial class MainWindow : Window
         MinimizeToTrayOnCloseCheckBox.IsChecked = _settings.MinimizeToTrayOnClose;
         StartMinimizedCheckBox.IsChecked = _settings.StartMinimized;
         TrayTempIconCheckBox.IsChecked = _settings.ShowTempInTray;
+        SmartSpeedAnimationCheckBox.IsChecked = _settings.SmartSpeedAnimation;
+        // 预设风速条的流动渐变和智能风速条动效共用这一个全局开关
+        FlowingGradientAnimation.IsEnabled = _settings.SmartSpeedAnimation;
         UpdateCloseButtonTooltip();
 
         _settings.StartWithWindows = StartupService.IsEnabled();
@@ -589,10 +703,7 @@ public partial class MainWindow : Window
         }
 
         _lastSampleHadData = hasValidTemperature;
-        _serialClient.SetHeartbeatEnabled(
-            !_isPaused &&
-            _lastSampleHadData &&
-            _serialClient.State == ConnectionState.Connected);
+        _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
 
         await Dispatcher.InvokeAsync(() =>
         {
@@ -600,6 +711,26 @@ public partial class MainWindow : Window
             UpdateTemperatureUi(reading, sent);
             RefreshTray();
         });
+    }
+
+    /// <summary>
+    /// 电脑端只在“已连接、未暂停、最近一次采样有有效温度”时发送心跳，
+    /// 用于避免 20 秒推送间隔时设备误判离线，同时保留 AIDA64 失效后的降速保护。
+    /// 例外是校准：设备 20 秒收不到任何联系就会清掉 cal 并回到基础，所以校准期间无条件保持心跳。
+    /// </summary>
+    private bool ShouldSendHeartbeat()
+    {
+        if (_serialClient.State != ConnectionState.Connected)
+        {
+            return false;
+        }
+
+        if (_noiseCalibrationRunning || _deviceState is { Calibration: > 0 })
+        {
+            return true;
+        }
+
+        return !_isPaused && _lastSampleHadData;
     }
 
     private void SyncSensorCombosIfChanged(List<SensorOption> allSensors)
@@ -826,6 +957,10 @@ public partial class MainWindow : Window
                 PortComboBox.IsEnabled = false;
                 _probePending = true;
                 _lastAutoSlotsCommand = null;
+                // 新连接：设备重连后会清掉智能、时间表接管和校准，收到首帧 #STATE 时按开关和时间表对账
+                _deviceSessionReconciled = false;
+                _baseDutyDragging = false;
+                ClearSmartOverride();
                 break;
 
             case ConnectionState.Connecting:
@@ -862,21 +997,27 @@ public partial class MainWindow : Window
                 ConnectButton.IsEnabled = true;
                 PortComboBox.IsEnabled = true;
                 _deviceState = null;
-                _lastDutyCycle = null;
-                _lastRpm = null;
+                _previousDeviceFrame = null;
                 _isEnhanced = false;
                 _probePending = false;
                 _lastAutoSlotsCommand = null;
                 _pendingModeAfterSlotsSync = null;
                 _slotsSyncTimer.Stop();
-                DutyValueText.Text = "--";
-                SetRpmDisplays(null, null);
+                PresetDutyText.Text = "预设 --";
+                PresetRpmText.Text = "-- RPM";
+                DutyValueText.Text = _actualDutyCycle is int lastActual ? $"实际 {lastActual}%" : "实际 --";
+                SetRpmDisplays(_actualDutyCycle, _actualRpm);
                 PwmText.Text = "--";
-                SetDutySliderValue(0);
-                _smartModeArmed = false;
+                SetBaseDutySliderValue(0);
                 _lastSmartSentDuty = null;
                 _lastSmartDecision = null;
+                _baseDutyDragging = false;
                 _smartEngine.Reset();
+                ResetDeviceSmartResend();
+                ClearSmartOverride();
+                // 设备基础自己会保留，接管却只存在于电脑的记忆里：断开后清掉，连上后重新对账
+                ClearScheduleTakeoverState();
+                _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
                 break;
         }
 
@@ -888,11 +1029,15 @@ public partial class MainWindow : Window
         UpdateCurvePageLive();
         UpdateSmartUi();
         UpdateScheduleUi();
+    }
 
-        if (state == ConnectionState.Connected)
-        {
-            _ = TryApplyPendingScheduleAsync();
-        }
+    /// <summary>固件握手被拒（版本不为 3）：连接保留，徽标常驻显示“固件过旧”，并提示一次升级固件。</summary>
+    private void OnFirmwareRejected()
+    {
+        UpdateSyncBadge();
+        UpdateCurveRow();
+        UpdateScheduleUi();
+        ShowNotice("固件版本过旧，请先升级固件", ToastTone.Warning, "firmware-old", source: "系统");
     }
 
     private void SetEnhancedProtocol(bool enhanced)
@@ -902,7 +1047,8 @@ public partial class MainWindow : Window
         if (!enhanced)
         {
             _deviceState = null;
-            _lastDutyCycle = null;
+            _previousDeviceFrame = null;
+            ClearSmartOverride();
         }
 
         UpdateControlAvailability();
@@ -913,36 +1059,51 @@ public partial class MainWindow : Window
         UpdateCurvePageLive();
         UpdateSmartUi();
         UpdateScheduleUi();
-
-        if (enhanced)
-        {
-            _ = TryApplyPendingScheduleAsync();
-        }
     }
 
     private void UpdateDeviceState(CoolerDeviceState state)
     {
+        // 重连后的首帧不与断开前的旧帧比较：设备重连时会清掉智能和时间表接管，
+        // 那是设备自己的复位，不是设备端操作
+        bool firstFrameOfSession = !_deviceSessionReconciled;
+        DeviceFrameMark? previous = firstFrameOfSession ? null : _previousDeviceFrame;
+
         _deviceState = state;
+
+        // AUTO 点击后的乐观显示：设备回显匹配就交还给设备状态；对账首帧和暂停时一律以设备为准
+        if (_isPaused || firstFrameOfSession)
+        {
+            ClearSmartOverride();
+        }
+        else if (_smartVisualOverride is { } desired)
+        {
+            if (IsSmartActive(state) == desired)
+            {
+                ClearSmartOverride();
+            }
+            else if (DateTime.Now >= _smartVisualOverrideUntil)
+            {
+                ClearSmartOverride();
+                AppendLog(LogLevel.Warning, "智能开关没有按预期生效，界面已按设备状态显示");
+            }
+        }
+
+        _previousDeviceFrame = DeviceFrameMark.Of(state);
         _isEnhanced = true;
         _probePending = false;
-        _lastDutyCycle = state.Duty;
-        _lastRpm = FanCurve.DutyToRpm(state.Duty);
-
-        if (_smartBaseSlot <= 0 && !state.IsManual && state.SlotNumber >= 1)
-        {
-            _smartBaseSlot = state.SlotNumber;
-        }
+        _actualDutyCycle = state.Duty;
+        _actualRpm = FanSpec.EstimateRpm(state.Duty);
 
         _syncingFromState = true;
         try
         {
-            if (DateTime.Now >= _dutyLocalEditUntil && !_dutyDebounceTimer.IsEnabled)
+            if (!_baseDutyDragging && DateTime.Now >= _dutyLocalEditUntil && !_dutyDebounceTimer.IsEnabled)
             {
-                DutySlider.Value = state.Duty;
+                SetBaseDutySliderValue(ResolveBaseDutyForDisplay());
             }
 
-            DutyValueText.Text = $"{state.Duty}%";
-            SetRpmDisplays(state.Duty, FanSpec.EstimateRpm(state.Duty));
+            DutyValueText.Text = $"实际 {state.Duty}%";
+            SetRpmDisplays(state.Duty, _actualRpm);
             if (DateTime.Now >= _offDutyLocalEditUntil && !_offDutyDebounceTimer.IsEnabled)
             {
                 OffDutySlider.Value = state.OffDuty;
@@ -966,6 +1127,27 @@ public partial class MainWindow : Window
             _syncingFromState = false;
         }
 
+        if (firstFrameOfSession)
+        {
+            // E7：握手后首帧 #STATE —— 按电脑这边的开关和时间表重新下发
+            _deviceSessionReconciled = true;
+            ResetDeviceSmartResend();
+            _ = ReconcileAfterReconnectAsync(state);
+        }
+        else
+        {
+            HandleDeviceSideChanges(previous, state);
+            _ = ResendSmartAfterDeviceOfflineAsync(state);
+        }
+
+        _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
+
+        // 挡位重新编号后欠设备的 #BASE（E8）：等到不在接管、不在校准时再发
+        if (_pendingGearResync is not null && !IsScheduleTakeoverActive && !_noiseCalibrationRunning)
+        {
+            _ = FlushGearResyncAsync();
+        }
+
         UpdateModeButtonsFromState();
         UpdateControlAvailability();
         UpdateSyncBadge();
@@ -975,10 +1157,210 @@ public partial class MainWindow : Window
         UpdateCurvePageLive();
         UpdateSmartUi();
         UpdateScheduleUi();
+    }
 
-        if (_pendingRestoreMode is not null)
+    /// <summary>
+    /// 设备端引起的变化（E5、E6）：只有基础、时间表接管或校准字段相对上一帧变了、来源是按键、
+    /// 并且电脑没有在途的控制命令时才算设备端操作。调速键连按只更新同一条提示。
+    /// </summary>
+    private void HandleDeviceSideChanges(DeviceFrameMark? previous, CoolerDeviceState state)
+    {
+        if (previous is not { } last)
         {
-            _ = TryApplyPendingRestoreAsync();
+            return;
+        }
+
+        // 时间表接管被结束：电脑自己发的退出命令有在途窗口，不算设备端让出
+        if (last.SchedOn && !state.SchedOn)
+        {
+            if (IsScheduleExitInFlight)
+            {
+                _scheduleExitInFlightUntil = DateTime.MinValue;
+            }
+            else if (ScheduleEndedByOtherControlCommand)
+            {
+                // #MODE 或换槽位表会顺带结束接管；不是让出，下一轮评估照常
+                AppendLog(LogLevel.Info, "时间表接管已被电脑指令结束");
+                ClearScheduleTakeoverState();
+            }
+            else if (IsScheduleTakeoverActive)
+            {
+                YieldScheduleToDevice(state);
+                return;
+            }
+            else
+            {
+                // 电脑这边已经不在接管（例如退出指令没等到 ACK）：设备只是迟一步跟上，不算设备端让出
+                AppendLog(LogLevel.Info, "时间表接管：设备已确认结束");
+            }
+        }
+
+        bool baseChanged = last.IsManual != state.IsManual ||
+                           last.SlotNumber != state.SlotNumber ||
+                           last.ManualDuty != state.ManualDuty ||
+                           last.GearNumber != state.GearNumber;
+        if (!baseChanged || state.LastSource != 'k' || ControlCommandEchoPending)
+        {
+            return;
+        }
+
+        // 设备按键引起的变化只在这处写一条日志，浮窗本身不再重复写
+        AppendLog(LogLevel.Info, $"设备按键：基础切换到{DescribeBase(state)}");
+        ShowNotice($"设备端已切换到{DescribeBase(state)}", ToastTone.Info, "device-base", deviceOrigin: true, writeLog: false, source: "设备端");
+    }
+
+    /// <summary>
+    /// 设备端按键结束了时间表接管：本时段标记为已让出（下一时段照常），
+    /// 智能回到接管前的开关状态，接管前开着就补发 #SMART 1。
+    /// </summary>
+    private void YieldScheduleToDevice(CoolerDeviceState state)
+    {
+        if (_scheduleOccurrence is { } occurrence)
+        {
+            AppendLog(
+                LogLevel.Warning,
+                $"设备按键：时间表接管被结束（{occurrence.Entry.WindowText}），基础切换到{DescribeBase(state)}，本时段不再接管");
+        }
+
+        YieldActivePeriods(DateTime.Now);
+        ClearScheduleTakeoverState();
+        ShowNotice("已退出时间表模式：设备端操作，本时段不再接管，下一时段照常执行", ToastTone.Warning, "sched-yield", deviceOrigin: true, writeLog: false, source: "设备端");
+
+        if (_preScheduleSmart && _serialClient.State == ConnectionState.Connected)
+        {
+            _ = ResumeSmartAfterTakeoverAsync("设备端操作结束了时间表接管");
+        }
+    }
+
+    private bool IsScheduleExitInFlight => _scheduleExitInFlightUntil > DateTime.Now;
+
+    private bool ControlCommandEchoPending =>
+        _controlCommandsInFlight > 0 || _lastControlCommandAt + ControlCommandEchoWindow > DateTime.Now;
+
+    /// <summary>刚发过、而且会顺带结束时间表接管的电脑指令：#MODE 和换槽位表（#SLOTS）。</summary>
+    private bool ScheduleEndedByOtherControlCommand =>
+        ControlCommandEchoPending &&
+        _lastControlCommand is { } command &&
+        (command.StartsWith("#MODE", StringComparison.Ordinal) ||
+         command.StartsWith("#SLOTS", StringComparison.Ordinal));
+
+    /// <summary>
+    /// E7 连接对账：设备每次重连都会回到基础（智能、时间表接管、校准都被它清掉），
+    /// 电脑按自己的开关和时间表重新下发。接管期间绝不为全局智能发 #SMART 1 或 #MODE。
+    /// </summary>
+    private async Task ReconcileAfterReconnectAsync(CoolerDeviceState firstState)
+    {
+        // 设备把挡位序号存在自己的 NVS 里，电脑改过挡位表或重启后可能对不上：先按上报的 man 和 gear 核对
+        QueueGearCheckFromDevice(firstState);
+
+        ScheduleOccurrence? active = GetScheduleCandidate(DateTime.Now);
+        if (active is not null)
+        {
+            AppendLog(LogLevel.Info, $"连接对账：{active.Entry.WindowText} 的时段仍在生效，重新交给时间表");
+            await EnterScheduleTakeoverAsync(active, ReconcileSource);
+            return;
+        }
+
+        _scheduleChainActive = false;
+        bool wasInTakeover = IsScheduleTakeoverActive;
+        if (wasInTakeover || firstState.SchedOn)
+        {
+            // 没有生效时段了：电脑还记着接管，或设备上还残留着 sched，都结束掉
+            AppendLog(LogLevel.Info, "连接对账：当前没有生效中的时段，结束时间表接管");
+            await ExitScheduleTakeoverAsync(ReconcileSource, yieldPeriod: false);
+        }
+
+        // 刚退出接管的那一步已按接管前的开关决定发不发 #SMART 1，不重复发。
+        // 其余情况：不在接管、全局智能开、设备 smart 为 0 才恢复；接管期间绝不为全局智能发 #SMART 1（它会结束接管）
+        if (!wasInTakeover && !firstState.SmartOn && Smart.Enabled)
+        {
+            AppendLog(LogLevel.Info, "连接对账：全局智能开关是开的，恢复智能调节");
+            await ResumeSmartAfterTakeoverAsync(ReconcileSource);
+        }
+    }
+
+    /// <summary>设备上的智能恢复（或电脑这边已关掉）后清掉补发计数：下一次离线结束重新数两帧。</summary>
+    private void ResetDeviceSmartResend()
+    {
+        _deviceSmartOffFrames = 0;
+        _deviceSmartResendTried = false;
+        _deviceSmartResendWarned = false;
+        _deviceSmartResendBusy = false;
+    }
+
+    /// <summary>
+    /// 电脑超过 20 秒没有联系（暂停、卡顿）但蓝牙没断时，设备会自己结束智能并保持风速，
+    /// 连接对账不会触发，而开关还开着。协议正常、没有暂停、没有校准、没有时间表接管、
+    /// 没有待处理的智能切换时，连续两帧 #STATE 都是 smart=0 就按连接对账恢复智能的路径
+    /// 补发一次 #SMART 1（不改 Smart.Enabled）；补发后设备仍不认就只警告一次，
+    /// 等重连对账或用户手动切换。
+    /// </summary>
+    private async Task ResendSmartAfterDeviceOfflineAsync(CoolerDeviceState state)
+    {
+        if (IsSmartActive(state) || !Smart.Enabled)
+        {
+            // 设备上的智能回来了，或电脑这边已经关掉：这一轮结束，计数和标记全部清掉
+            ResetDeviceSmartResend();
+            return;
+        }
+
+        if (_deviceSmartResendBusy ||
+            _isPaused ||
+            !_isEnhanced ||
+            _serialClient.State != ConnectionState.Connected ||
+            _noiseCalibrationRunning ||
+            state.Calibration != 0 ||
+            IsScheduleTakeoverActive ||
+            _pendingScheduleEntry is not null ||
+            IsScheduleExitInFlight ||
+            ControlCommandEchoPending ||
+            state.SchedOn ||
+            _smartVisualOverride is not null)
+        {
+            // 条件不齐（暂停、校准、接管及其建立/退出回显窗口、在途的智能切换）不计数，条件齐了再重新数两帧；
+            // 控制命令回显未到（ControlCommandEchoPending）也不计数：#SCHED 的 await 期间和发出后 1.5 秒内设备仍上报 smart=0，
+            // 数满两帧会误补发 #SMART 1、把刚建立的接管打掉；#SCHED 成功后 _scheduleOccurrence 立刻写入、
+            // 由 IsScheduleTakeoverActive 继续挡住，发送失败由 _pendingScheduleEntry 挡住
+            _deviceSmartOffFrames = 0;
+            return;
+        }
+
+        _deviceSmartOffFrames++;
+        if (_deviceSmartResendTried)
+        {
+            // 补发过一次设备还是 smart=0：只警告一次并停下，等重连对账或用户手动切换
+            if (!_deviceSmartResendWarned)
+            {
+                _deviceSmartResendWarned = true;
+                AppendLog(LogLevel.Warning, "设备端仍上报 smart=0，不再补发，等重连对账或手动切换");
+            }
+
+            return;
+        }
+
+        if (_deviceSmartOffFrames < DeviceSmartResendFrames)
+        {
+            return;
+        }
+
+        _deviceSmartResendTried = true;
+        _deviceSmartResendBusy = true;
+        try
+        {
+            // 和连接对账恢复智能同一条路径：#SMART 1 加引擎续算，不改 Smart.Enabled
+            bool ok = await SendSmartOnAsync();
+            AppendLog(
+                ok ? LogLevel.Info : LogLevel.Warning,
+                ok ? "设备端已结束智能（电脑离线），已重新开启智能调节" : "设备端已结束智能（电脑离线），补发 #SMART 1 失败，等重连对账或手动切换");
+            if (!ok)
+            {
+                // 发送本身没成功也算这一轮结束：只留这一条警告，不再反复补发
+                _deviceSmartResendWarned = true;
+            }
+        }
+        finally
+        {
+            _deviceSmartResendBusy = false;
         }
     }
 
@@ -995,37 +1377,37 @@ public partial class MainWindow : Window
 
     private void UpdateLiveRpm(int duty, int rpm)
     {
-        _lastDutyCycle = duty;
+        _actualDutyCycle = duty;
         // 设备只回传占空比；RPM 统一由 FanSpec 换算，与固件保持同一舍入规则。
-        int convertedRpm = FanCurve.DutyToRpm(duty);
-        _lastRpm = convertedRpm;
+        int convertedRpm = FanSpec.EstimateRpm(duty);
+        _actualRpm = convertedRpm;
 
-        // 手动滑杆拖动/防抖期间让用户自己的数值占优，等下一次稳定上报再对齐
-        if (DateTime.Now < _dutyLocalEditUntil || _dutyDebounceTimer.IsEnabled)
+        // 实际输出始终显示；基准条在拖动或防抖期间让用户自己的数值占优，等下一次稳定上报再对齐
+        SmartSpeedBar.Value = duty;
+        DutyValueText.Text = $"实际 {duty}%";
+        SetRpmDisplays(duty, convertedRpm);
+        if (!_baseDutyDragging && DateTime.Now >= _dutyLocalEditUntil && !_dutyDebounceTimer.IsEnabled)
         {
-            UpdateCurvePageLive();
-            return;
+            SetBaseDutySliderValue(ResolveBaseDutyForDisplay());
         }
 
-        SetDutySliderValue(duty);
-        DutyValueText.Text = $"{duty}%";
-        SetRpmDisplays(duty, convertedRpm);
         RefreshTray();
         UpdateCurvePageLive();
     }
 
     private void UpdateLegacyDuty(int duty)
     {
-        _lastDutyCycle = duty;
-        _lastRpm = FanCurve.DutyToRpm(duty);
+        _actualDutyCycle = duty;
+        _actualRpm = FanSpec.EstimateRpm(duty);
         if (_isEnhanced)
         {
             return;
         }
 
-        DutyValueText.Text = $"{duty}%";
+        DutyValueText.Text = $"实际 {duty}%";
         SetRpmDisplays(duty, FanCurve.DutyToRpm(duty));
-        SetDutySliderValue(duty);
+        SmartSpeedBar.Value = duty;
+        SetBaseDutySliderValue(duty);
         UpdateCurveRow();
         RefreshTray();
         UpdateCurvePageLive();
@@ -1038,24 +1420,194 @@ public partial class MainWindow : Window
             : string.Create(CultureInfo.InvariantCulture, $"PWM {hz} Hz");
     }
 
-    private void SetDutySliderValue(double value)
+    private void SetBaseDutySliderValue(double value)
     {
+        if (_baseDutyDragging)
+        {
+            return;
+        }
+
+        // 可能是在 UpdateDeviceState 的同步块里调用的：保留外层的标志，别把它提前清掉
+        bool previous = _syncingFromState;
         _syncingFromState = true;
-        DutySlider.Value = Math.Clamp(value, 0, 100);
-        _syncingFromState = false;
+        BaseDutySlider.Value = Math.Clamp(value, 0, 100);
+        _syncingFromState = previous;
     }
 
     private void UpdateControlAvailability()
     {
         bool enhanced = _isEnhanced && _serialClient.State == ConnectionState.Connected;
-        ModeButtonsPanel.IsEnabled = enhanced;
-        DutySlider.IsEnabled = enhanced && _deviceState?.IsManual == true;
+        // 校准或测底噪期间模式行全部置灰，不可操作
+        ModeButtonsPanel.IsEnabled = enhanced && !_noiseCalibrationRunning;
+        // 基准风速条只在基础是 MANUAL 时能拖（挡位和槽位一样只读）；接管中和校准中变灰
+        BaseDutySlider.IsEnabled = enhanced &&
+                                   _deviceState is { IsManual: true, GearNumber: 0 } &&
+                                   !IsScheduleTakeoverActive &&
+                                   !_noiseCalibrationRunning;
         OffDutySlider.IsEnabled = enhanced;
         PeriodTextBox.IsEnabled = enhanced;
         FrequencyTextBox.IsEnabled = enhanced;
         EditCurveButton.IsEnabled = true;
+        UpdateSpeedBars();
     }
 
+    /// <summary>
+    /// 预设风速条要显示的数值：接管中取该时段目标，否则是配置里的基础
+    /// （槽位按当前温度的曲线，挡位和手动取固定风速）；没有有效温度时槽位退回设备实际输出。
+    /// </summary>
+    private int ResolveBaseDutyForDisplay()
+    {
+        if (_deviceState is not { } state)
+        {
+            return 0;
+        }
+
+        ScheduleEntry? target = IsScheduleTakeoverActive ? _scheduleOccurrence?.Entry : null;
+        if (target is null && state.IsManual && state.GearNumber > 0)
+        {
+            // 基础来自挡位：预设直接取挡位表里的风速，和温度无关
+            GearProfile? presetGear = _library.Gears.FirstOrDefault(g => g.No == state.GearNumber);
+            return presetGear?.DutyPercent ?? state.ManualDuty;
+        }
+
+        float? temperature = GetCurveTemperature();
+        if (temperature.HasValue)
+        {
+            return ResolveBaseDuty(temperature.Value, state, target);
+        }
+
+        if (target is not null &&
+            ScheduleTarget.TryParse(target.Target, out ScheduleTargetKind kind, out int number) &&
+            kind == ScheduleTargetKind.Gear &&
+            _library.Gears.FirstOrDefault(g => g.No == number) is { } targetGear)
+        {
+            return targetGear.DutyPercent;
+        }
+
+        if (state.IsManual)
+        {
+            // 预设是配置里的值：基础来自挡位时取挡位表里的风速（设备可能还没回显新值）
+            GearProfile? presetGear = state.GearNumber > 0
+                ? _library.Gears.FirstOrDefault(g => g.No == state.GearNumber)
+                : null;
+            return presetGear?.DutyPercent ?? state.ManualDuty;
+        }
+
+        return state.Duty;
+    }
+
+    /// <summary>
+    /// 两条风速条：预设条显示配置里定的风速，智能风速条显示设备的实际输出；智能生效（且不在校准）时
+    /// 第二行展开并淡入，不生效时收起、不占高度。数值、可用性和动效开关每次状态变化都刷新。
+    /// </summary>
+    private void UpdateSpeedBars()
+    {
+        if (SmartSpeedBar is null || BaseDutySlider is null || SmartSpeedRow is null)
+        {
+            return;
+        }
+
+        CoolerDeviceState? state = _deviceState;
+        bool connected = _isEnhanced && _serialClient.State == ConnectionState.Connected && state is not null;
+        int presetDuty = ResolveBaseDutyForDisplay();
+
+        // 拖动或防抖期间让用户自己的数值占优，别被还没回显的旧设备状态顶回去
+        bool localPresetEdit = _baseDutyDragging ||
+                               DateTime.Now < _dutyLocalEditUntil ||
+                               _dutyDebounceTimer.IsEnabled;
+        if (!localPresetEdit)
+        {
+            SetBaseDutySliderValue(presetDuty);
+            if (PresetDutyText is not null)
+            {
+                PresetDutyText.Text = connected ? $"预设 {presetDuty}%" : "预设 --";
+            }
+
+            if (PresetRpmText is not null)
+            {
+                PresetRpmText.Text = connected
+                    ? string.Create(CultureInfo.InvariantCulture, $"{FanSpec.EstimateRpm(presetDuty):N0} RPM")
+                    : "-- RPM";
+            }
+        }
+
+        // 智能风速行的百分比、滑条和转速必须来自同一份设备实际值；
+        // #RPM 可能比 #STATE 更新，优先用 _actualDutyCycle/_actualRpm，只有还没有实际值时才退回当前 #STATE。
+        int? actualDutyForDisplay = _actualDutyCycle;
+        if (actualDutyForDisplay is null && connected && state is not null)
+        {
+            actualDutyForDisplay = state.Duty;
+        }
+
+        int actualDuty = actualDutyForDisplay ?? 0;
+        int? actualRpm = _actualRpm;
+        if (actualRpm is null && actualDutyForDisplay.HasValue)
+        {
+            actualRpm = FanSpec.EstimateRpm(actualDuty);
+        }
+
+        if (DutyValueText is not null)
+        {
+            DutyValueText.Text = connected
+                ? $"实际 {actualDuty}%"
+                : _actualDutyCycle is int lastDuty ? $"实际 {lastDuty}%" : "实际 --";
+        }
+
+        // 同一行的转速和右上角 FAN 卡片也用这份实际值，避免百分比与 RPM 来自不同帧
+        SetRpmDisplays(actualDutyForDisplay, actualRpm);
+
+        BaseDutySlider.IsEnabled = connected &&
+                                   state is { IsManual: true, GearNumber: 0 } &&
+                                   !IsScheduleTakeoverActive &&
+                                   !_noiseCalibrationRunning;
+
+        bool smartActive = connected && state is { } device && device.Calibration == 0 && IsSmartActiveForUi(device);
+        SmartSpeedBar.Value = actualDuty;
+        SmartSpeedBar.IsSmartActive = smartActive;
+        SmartSpeedBar.IsAnimationEnabled = _settings.SmartSpeedAnimation && IsMainWindowOpen;
+        UpdateSmartSpeedRow(smartActive);
+    }
+
+    /// <summary>智能风速行的展开 / 收起：0.3 秒展开并淡入，0.25 秒淡出并收拢，下方控件跟着平滑移动。</summary>
+    private void UpdateSmartSpeedRow(bool visible)
+    {
+        if (visible == _smartSpeedRowShown)
+        {
+            return;
+        }
+
+        _smartSpeedRowShown = visible;
+        double from = double.IsNaN(SmartSpeedRow.Height) ? 0 : SmartSpeedRow.Height;
+        if (visible)
+        {
+            SmartSpeedRow.Visibility = Visibility.Visible;
+            SmartSpeedRow.BeginAnimation(
+                HeightProperty,
+                new DoubleAnimation(from, SmartSpeedRowHeight, TimeSpan.FromSeconds(0.3))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                });
+            SmartSpeedRow.BeginAnimation(OpacityProperty, new DoubleAnimation(SmartSpeedRow.Opacity, 1, TimeSpan.FromSeconds(0.3)));
+            return;
+        }
+
+        var fade = new DoubleAnimation(SmartSpeedRow.Opacity, 0, TimeSpan.FromSeconds(0.25));
+        var shrink = new DoubleAnimation(from, 0, TimeSpan.FromSeconds(0.25))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        shrink.Completed += (_, _) =>
+        {
+            if (!_smartSpeedRowShown)
+            {
+                SmartSpeedRow.Visibility = Visibility.Collapsed;
+            }
+        };
+        SmartSpeedRow.BeginAnimation(HeightProperty, shrink);
+        SmartSpeedRow.BeginAnimation(OpacityProperty, fade);
+    }
+
+    /// <summary>同步徽标只表示同步类状态（连接、固件握手、槽位表是否一致）；谁在控制由模式行和顶部状态条表达。</summary>
     private void UpdateSyncBadge()
     {
         if (SyncBadgeText is null || SyncDot is null)
@@ -1071,67 +1623,48 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_serialClient.IsFirmwareRejected)
+        {
+            SetSyncBadge(true, "固件过旧");
+            return;
+        }
+
         if (!_isEnhanced)
         {
-            SyncDot.Fill = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-            SyncBadgeText.Text = _probePending ? "检测中" : "仅温度";
-            SyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            SetSyncBadge(true, _probePending ? "检测中" : "等待握手");
             return;
         }
 
         if (_deviceState is null)
         {
-            SyncDot.Fill = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-            SyncBadgeText.Text = "等待状态";
-            SyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            SetSyncBadge(true, "等待状态");
             return;
         }
 
-        if (_pendingScheduleEntry is not null)
+        if (_deviceState.Calibration != 0)
         {
-            SyncDot.Fill = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-            SyncBadgeText.Text = "待应用";
-            SyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            SetSyncBadge(true, "校准中");
             return;
         }
 
-        if (_pendingRestoreMode is not null)
-        {
-            SyncDot.Fill = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-            SyncBadgeText.Text = "待恢复";
-            SyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-            return;
-        }
-
-        // “已同步”只表示槽位表一致；Smart/时间表正在接管时显示控制权，
-        // 设备与本地槽位不一致时显示待同步，避免与下方同步提示条矛盾。
+        // “已同步”只表示槽位表一致；设备与本地槽位不一致时显示待同步，避免与下方同步提示条矛盾。
         if (!LibraryMatchesDevice())
         {
-            SyncDot.Fill = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-            SyncBadgeText.Text = "待同步";
-            SyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            SetSyncBadge(true, "待同步");
             return;
         }
 
-        if (_appliedScheduleKey is not null)
-        {
-            SyncDot.Fill = new SolidColorBrush(Color.FromRgb(102, 204, 255));
-            SyncBadgeText.Text = "时间表控制";
-            SyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(102, 204, 255));
-            return;
-        }
+        SetSyncBadge(false, "已同步");
+    }
 
-        if (Smart.Enabled)
-        {
-            SyncDot.Fill = new SolidColorBrush(Color.FromRgb(102, 204, 255));
-            SyncBadgeText.Text = "智能调控";
-            SyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(102, 204, 255));
-            return;
-        }
-
-        SyncDot.Fill = new SolidColorBrush(Color.FromRgb(52, 211, 153));
-        SyncBadgeText.Text = "已同步";
-        SyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
+    private void SetSyncBadge(bool warning, string text)
+    {
+        byte r = (byte)(warning ? 245 : 52);
+        byte g = (byte)(warning ? 158 : 211);
+        byte b = (byte)(warning ? 11 : 153);
+        SyncDot.Fill = new SolidColorBrush(Color.FromRgb(r, g, b));
+        SyncBadgeText.Text = text;
+        SyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(r, g, b));
     }
 
     private void UpdateSyncBanner()
@@ -1165,65 +1698,379 @@ public partial class MainWindow : Window
         return true;
     }
 
+    // === 模式行：基础组（槽位 / 挡位 / MANUAL，单选）+ 细分隔线 + 附加组（AUTO、SCHED 两个独立开关） ===
+
+    private bool _modeRowTakeoverPalette;
+
+    private static TextBlock CreateSegmentText(string text) => new()
+    {
+        Text = text,
+        MaxWidth = ModeSegmentTextMaxWidth,
+        TextTrimming = TextTrimming.CharacterEllipsis
+    };
+
     private void RebuildModeButtons()
     {
         _rebuildingModeButtons = true;
         ModeButtonsPanel.Children.Clear();
 
-        for (int i = 0; i < _library.Slots.Count; i++)
+        int slotTotal = _library.Slots.Count;
+        var slotGroup = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        for (int i = 0; i < slotTotal; i++)
         {
             SlotAssignment slot = _library.Slots[i];
             CurveProfile? profile = _library.GetProfile(slot.ProfileId);
-            var button = new RadioButton
+            string position = (i + 1).ToString(CultureInfo.InvariantCulture);
+            slotGroup.Children.Add(new RadioButton
             {
-                Style = (Style)FindResource("FluentSegmentStyle"),
+                Style = (Style)FindResource("ModeSegmentStyle"),
                 GroupName = "CoolerMode",
-                Content = slot.Name,
-                Tag = (i + 1).ToString(CultureInfo.InvariantCulture),
-                ToolTip = profile is null ? slot.Name : $"{slot.Name} · {profile.Name}"
-            };
-            button.Checked += ModeButton_Checked;
-            ModeButtonsPanel.Children.Add(button);
+                Content = CreateSegmentText(slot.Name),
+                Tag = ModeTagSlot + position,
+                ToolTip = profile is null || string.Equals(profile.Name, slot.Name, StringComparison.Ordinal)
+                    ? $"槽位 {position}/{slotTotal} · {slot.Name} · 按曲线出风"
+                    : $"槽位 {position}/{slotTotal} · {slot.Name}（{profile.Name}）· 按曲线出风"
+            });
         }
 
-        var manualButton = new RadioButton
+        ModeButtonsPanel.Children.Add(slotGroup);
+        ModeButtonsPanel.Children.Add(CreateModeDivider(new Thickness(4, 0, 4, 0)));
+
+        var gearGroup = new WrapPanel
         {
-            Style = (Style)FindResource("FluentSegmentStyle"),
-            GroupName = "CoolerMode",
-            Content = "手动",
-            Tag = "M",
-            ToolTip = "手动模式固定在最后一档"
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
         };
-        manualButton.Checked += ModeButton_Checked;
-        ModeButtonsPanel.Children.Add(manualButton);
+        foreach (GearProfile gear in _library.Gears)
+        {
+            gearGroup.Children.Add(new RadioButton
+            {
+                Style = (Style)FindResource("ModeSegmentStyle"),
+                GroupName = "CoolerMode",
+                Content = CreateSegmentText(gear.Name),
+                Tag = ModeTagGear + gear.No.ToString(CultureInfo.InvariantCulture),
+                ToolTip = $"挡位 {gear.No} · {gear.Name} · 固定风速 {gear.DutyPercent}%（{gear.Rpm:N0} RPM）"
+            });
+        }
+
+        ModeButtonsPanel.Children.Add(gearGroup);
+        ModeButtonsPanel.Children.Add(CreateModeDivider(new Thickness(4, 0, 4, 0)));
+
+        var manualGroup = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        manualGroup.Children.Add(new RadioButton
+        {
+            Style = (Style)FindResource("ModeSegmentStyle"),
+            GroupName = "CoolerMode",
+            Content = CreateSegmentText("MANUAL"),
+            Tag = ModeTagManual,
+            ToolTip = "手动：自己调出来的风速"
+        });
+
+        ModeButtonsPanel.Children.Add(manualGroup);
+        ModeButtonsPanel.Children.Add(CreateModeDivider(new Thickness(8, 0, 8, 0)));
+
+        var toggleGroup = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        toggleGroup.Children.Add(new ToggleButton
+        {
+            Style = (Style)FindResource("ModeSegmentToggleStyle"),
+            Content = CreateSegmentText("AUTO"),
+            Tag = ModeTagAuto
+        });
+        toggleGroup.Children.Add(new ToggleButton
+        {
+            Style = (Style)FindResource("ModeSegmentToggleStyle"),
+            Content = CreateSegmentText("SCHED"),
+            Tag = ModeTagSched
+        });
+
+        ModeButtonsPanel.Children.Add(toggleGroup);
+
+        foreach (FrameworkElement element in EnumerateModeSegments())
+        {
+            if (element is RadioButton segment)
+            {
+                segment.Checked += ModeSegment_Checked;
+            }
+            else if (element is ToggleButton toggle)
+            {
+                toggle.Click += ModeToggle_Click;
+            }
+
+            ApplyModeSegmentAutomationId(element);
+        }
 
         _rebuildingModeButtons = false;
         UpdateModeButtonsFromState();
     }
 
-    private void UpdateModeButtonsFromState()
+    /// <summary>遍历模式行里的所有段（分组容器里的一层），分隔线也会返回，由调用处按类型忽略。</summary>
+    private IEnumerable<FrameworkElement> EnumerateModeSegments()
     {
-        string? active = _deviceState is null
-            ? null
-            : _deviceState.IsManual
-                ? "M"
-                : _deviceState.SlotNumber.ToString(CultureInfo.InvariantCulture);
-
-        _rebuildingModeButtons = true;
         foreach (object child in ModeButtonsPanel.Children)
         {
-            if (child is RadioButton button)
+            if (child is Panel panel)
             {
-                button.IsChecked = string.Equals(button.Tag?.ToString(), active, StringComparison.Ordinal);
+                foreach (object grandChild in panel.Children)
+                {
+                    if (grandChild is FrameworkElement element)
+                    {
+                        yield return element;
+                    }
+                }
+            }
+            else if (child is FrameworkElement element)
+            {
+                yield return element;
+            }
+        }
+    }
+
+    private Border CreateModeDivider(Thickness margin) => new()
+    {
+        Width = 1,
+        Height = 16,
+        Background = (Brush)FindResource("DividerBrush"),
+        Margin = margin,
+        VerticalAlignment = VerticalAlignment.Center
+    };
+
+    /// <summary>只加自动化标识，外观和行为都不变。</summary>
+    private static void ApplyModeSegmentAutomationId(FrameworkElement element)
+    {
+        if (element.Tag is not string automationTag)
+        {
+            return;
+        }
+
+        if (automationTag.StartsWith(ModeTagSlot, StringComparison.Ordinal) &&
+            int.TryParse(automationTag[ModeTagSlot.Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int autoSlot))
+        {
+            AutomationProperties.SetAutomationId(element, "ModeSlot" + autoSlot.ToString(CultureInfo.InvariantCulture));
+        }
+        else if (automationTag.StartsWith(ModeTagGear, StringComparison.Ordinal) &&
+                 int.TryParse(automationTag[ModeTagGear.Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int autoGear))
+        {
+            AutomationProperties.SetAutomationId(element, "ModeGear" + autoGear.ToString(CultureInfo.InvariantCulture));
+        }
+        else if (automationTag == ModeTagManual)
+        {
+            AutomationProperties.SetAutomationId(element, "ModeManual");
+        }
+        else if (automationTag == ModeTagAuto)
+        {
+            AutomationProperties.SetAutomationId(element, "ModeAuto");
+        }
+        else if (automationTag == ModeTagSched)
+        {
+            AutomationProperties.SetAutomationId(element, "ModeSched");
+        }
+    }
+
+    /// <summary>设备当前的基础对应模式行里的哪一段：槽位；挡位只有设备报了 gear 才算；其余是 MANUAL。</summary>
+    private static string GetBaseTag(CoolerDeviceState state) =>
+        state.IsManual
+            ? (state.GearNumber > 0
+                ? ModeTagGear + state.GearNumber.ToString(CultureInfo.InvariantCulture)
+                : ModeTagManual)
+            : ModeTagSlot + state.SlotNumber.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>时间表目标对应模式行里的哪一段。</summary>
+    private static string? GetTakeoverTargetTag(ScheduleEntry entry)
+    {
+        if (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number))
+        {
+            return null;
+        }
+
+        return kind == ScheduleTargetKind.Slot
+            ? ModeTagSlot + number.ToString(CultureInfo.InvariantCulture)
+            : ModeTagGear + number.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// 点击 AUTO 后先按“即将生效”显示：AUTO 段、SCHED+ 和智能风速行用这个值，
+    /// 设备回显匹配或 3 秒超时后清掉，回到以设备上报为准；暂停、断开、对账时不使用。
+    /// </summary>
+    private bool? EffectiveSmartOverride =>
+        !_isPaused &&
+        _isEnhanced &&
+        _serialClient.State == ConnectionState.Connected &&
+        _deviceState is not null &&
+        _smartVisualOverride is bool overrideValue &&
+        DateTime.Now < _smartVisualOverrideUntil
+            ? overrideValue
+            : null;
+
+    private void BeginSmartOverride(bool enabled)
+    {
+        if (!_isPaused && _isEnhanced && _serialClient.State == ConnectionState.Connected && _deviceState is not null)
+        {
+            _smartVisualOverride = enabled;
+            _smartVisualOverrideUntil = DateTime.Now.AddSeconds(3);
+        }
+    }
+
+    private void ClearSmartOverride()
+    {
+        _smartVisualOverride = null;
+        _smartVisualOverrideUntil = DateTime.MinValue;
+    }
+
+    /// <summary>界面上的智能是否生效：优先用点击后的“即将生效”值，否则看设备上报。</summary>
+    private bool IsSmartActiveForUi(CoolerDeviceState state) => EffectiveSmartOverride ?? IsSmartActive(state);
+
+    /// <summary>
+    /// AUTO 段是否点亮：设备 smart 为 1，或 sched 为 1 且该时段开了智能；没有设备状态时看智能开关本身。
+    /// 重连中读不到设备上报：接管中这一段显示的是该时段的开关，不是全局的；
+    /// 断开时接管标记已清，还是看全局开关。
+    /// </summary>
+    private bool IsAutoSegmentLit =>
+        _deviceState is { } state && _serialClient.State == ConnectionState.Connected
+            ? IsSmartActiveForUi(state)
+            : _scheduleOccurrence is { } current
+                ? current.Entry.SmartEnabled
+                : Smart.Enabled;
+
+    /// <summary>
+    /// 按设备上报点亮：基础段只亮一个，接管中改亮该时段的目标；AUTO、SCHED 各自独立；
+    /// 接管中整行换成橘色系。
+    /// </summary>
+    private void UpdateModeButtonsFromState()
+    {
+        CoolerDeviceState? state = _serialClient.State == ConnectionState.Connected ? _deviceState : null;
+        bool takeover = IsScheduleTakeoverActive;
+        string? activeTag = takeover && _scheduleOccurrence is { } current
+            ? GetTakeoverTargetTag(current.Entry)
+            : state is null ? null : GetBaseTag(state);
+
+        _rebuildingModeButtons = true;
+        foreach (FrameworkElement element in EnumerateModeSegments())
+        {
+            if (element is RadioButton segment)
+            {
+                segment.IsChecked = string.Equals(segment.Tag as string, activeTag, StringComparison.Ordinal);
+            }
+            else if (element is ToggleButton toggle)
+            {
+                if (string.Equals(toggle.Tag as string, ModeTagAuto, StringComparison.Ordinal))
+                {
+                    toggle.IsChecked = IsAutoSegmentLit;
+                    SetSegmentToolTip(toggle, takeover
+                        ? "该时段的智能开关：改动会写入时间表"
+                        : "智能调节开关，与智能调节页的开关是同一个");
+                }
+                else if (string.Equals(toggle.Tag as string, ModeTagSched, StringComparison.Ordinal))
+                {
+                    toggle.IsChecked = takeover;
+                    SetSegmentToolTip(toggle, takeover ? GetSchedTakeoverToolTip() : GetSchedIdleToolTip());
+                }
             }
         }
 
         _rebuildingModeButtons = false;
+
+        // 接管中整行换成橘色系；切换主题后由 ThemeToggleButton_Click 重新套一次
+        if (takeover != _modeRowTakeoverPalette)
+        {
+            _modeRowTakeoverPalette = takeover;
+            ApplyModeRowPalette();
+        }
     }
 
-    private async void ModeButton_Checked(object sender, RoutedEventArgs e)
+    private static void SetSegmentToolTip(FrameworkElement element, string toolTip)
+    {
+        if (!string.Equals(element.ToolTip as string, toolTip, StringComparison.Ordinal))
+        {
+            element.ToolTip = toolTip;
+        }
+    }
+
+    private string GetSchedTakeoverToolTip() =>
+        _scheduleOccurrence is { } current
+            ? $"时间表接管中：{current.Entry.WindowText} → {ScheduleTarget.Describe(current.Entry.Target, _library)}。再点一下结束接管，本时段不再接管"
+            : "时间表接管中：再点一下结束接管，本时段不再接管";
+
+    /// <summary>SCHED 没点亮时提示下一时段几点开始。</summary>
+    private string GetSchedIdleToolTip()
+    {
+        ScheduleOccurrence? next = ScheduleService.GetNext(_library.Schedules, DateTime.Now);
+        return next is null
+            ? "交给时间表接管：当前没有启用的时段"
+            : $"交给时间表接管：下一时段 {ScheduleService.FormatRelative(next.Start, DateTime.Now)} 开始（{next.Entry.WindowText}）";
+    }
+
+    /// <summary>模式行配色：常规蓝色系，时间表接管中整行换成橘色系。用面板级资源覆盖，样式不用改。</summary>
+    private void ApplyModeRowPalette()
+    {
+        ResourceDictionary resources = ModeButtonsPanel.Resources;
+        for (int i = 0; i < ModeRowBrushKeys.Length; i++)
+        {
+            if (_modeRowTakeoverPalette)
+            {
+                resources[ModeRowBrushKeys[i]] = FindResource(ModeRowTakeoverBrushKeys[i]);
+            }
+            else
+            {
+                resources.Remove(ModeRowBrushKeys[i]);
+            }
+        }
+    }
+
+    private async void ModeSegment_Checked(object sender, RoutedEventArgs e)
     {
         if (_rebuildingModeButtons || _isInitializing)
+        {
+            return;
+        }
+
+        if (_noiseCalibrationRunning || (sender as FrameworkElement)?.Tag is not string tag)
+        {
+            UpdateModeButtonsFromState();
+            return;
+        }
+
+        bool ok;
+        if (tag == ModeTagManual)
+        {
+            ok = await SwitchToManualAsync("软件操作");
+        }
+        else if (tag.StartsWith(ModeTagSlot, StringComparison.Ordinal) &&
+                 int.TryParse(tag[ModeTagSlot.Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int slot))
+        {
+            ok = await SwitchToSlotAsync(slot, "软件操作");
+        }
+        else if (tag.StartsWith(ModeTagGear, StringComparison.Ordinal) &&
+                 int.TryParse(tag[ModeTagGear.Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int gearNo))
+        {
+            ok = _library.Gears.FirstOrDefault(g => g.No == gearNo) is { } gear && await SwitchToGearAsync(gear, "软件操作");
+        }
+        else
+        {
+            ok = false;
+        }
+
+        if (!ok)
+        {
+            // 没有切换成功（或被接管锁定）就按设备上报点回去
+            UpdateModeButtonsFromState();
+        }
+    }
+
+    private async void ModeToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (_rebuildingModeButtons || _isInitializing || (sender as FrameworkElement)?.Tag is not string tag)
         {
             return;
         }
@@ -1234,45 +2081,856 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (Smart.Enabled)
+        if (tag == ModeTagAuto)
         {
-            UpdateCurveStatus("智能调节运行中，请先关闭智能调节再切换设备模式");
+            // AUTO 已点亮时再点等于关闭智能；点亮跟随实际的智能开关（接管中是该时段的，否则是全局的）
+            bool smartOn = IsScheduleTakeoverActive
+                ? _scheduleOccurrence?.Entry.SmartEnabled == true
+                : Smart.Enabled;
+            await SetSmartEnabledAsync(!smartOn, "软件操作");
+        }
+        else if (tag == ModeTagSched)
+        {
+            await ToggleScheduleTakeoverAsync("软件操作");
+        }
+
+        UpdateModeButtonsFromState();
+    }
+
+    // === 统一的切换入口：基础、智能开关、时间表接管都只从这里发命令，后面的页面都调用它们 ===
+
+    /// <summary>能改设备基础的前提：已连接、握手通过、有设备状态，且不在校准。</summary>
+    private bool CanChangeBase() =>
+        !_noiseCalibrationRunning &&
+        _serialClient.State == ConnectionState.Connected &&
+        _isEnhanced &&
+        _deviceState is not null;
+
+    /// <summary>电脑记忆中的时间表接管；设备上报的 sched 只用来核对，不单独作为“接管中”的依据。</summary>
+    private bool IsScheduleTakeoverActive => _scheduleOccurrence is not null;
+
+    /// <summary>接管中锁定基础：点基础段、拖基准风速条、应用挡位都不生效，只提示。</summary>
+    private bool BlockBaseChangeByTakeover()
+    {
+        if (!IsScheduleTakeoverActive)
+        {
+            return false;
+        }
+
+        ShowNotice("当前被时间表接管，点 SCHED 结束接管后再切换", ToastTone.Warning, "takeover-block", source: "时间表");
+        return true;
+    }
+
+    /// <summary>
+    /// 所有会改基础、接管或校准的指令都从这里发出：记下在途条数、时间和命令本身，
+    /// 用来把设备对这些指令的回显和设备端按键区分开（E6）。
+    /// </summary>
+    private async Task<bool> SendControlCommandAsync(string command, CancellationToken ct = default)
+    {
+        _controlCommandsInFlight++;
+        _lastControlCommandAt = DateTime.Now;
+        _lastControlCommand = command;
+        try
+        {
+            return await _serialClient.SendCommandAsync(command, ct);
+        }
+        finally
+        {
+            _controlCommandsInFlight--;
+        }
+    }
+
+    /// <summary>点槽位段：只换基础（#MODE），智能开关不变。</summary>
+    private async Task<bool> SwitchToSlotAsync(int slotNumber, string source)
+    {
+        if (!CanChangeBase() || BlockBaseChangeByTakeover())
+        {
+            return false;
+        }
+
+        if (slotNumber < 1 || slotNumber > _library.Slots.Count)
+        {
+            return false;
+        }
+
+        string name = _library.Slots[slotNumber - 1].Name;
+        bool ok = await SendControlCommandAsync("#MODE " + slotNumber.ToString(CultureInfo.InvariantCulture));
+        AppendLog(
+            ok ? LogLevel.Info : LogLevel.Warning,
+            ok
+                ? $"{source}：基础切换到槽位 {slotNumber}/{_library.Slots.Count}（{name}），智能开关不变"
+                : $"{source}：切换到槽位 {slotNumber}（{name}）失败");
+        return ok;
+    }
+
+    /// <summary>
+    /// 点 MANUAL 段：发 #MODE M。设备从槽位进入手动时保持当前风速；智能开着时取该槽位曲线在当前温度下的值，
+    /// 保证输出不跳。从挡位进入只清掉挡位标记，风速不变。
+    /// </summary>
+    private async Task<bool> SwitchToManualAsync(string source)
+    {
+        if (!CanChangeBase() || BlockBaseChangeByTakeover())
+        {
+            return false;
+        }
+
+        bool ok = await SendControlCommandAsync("#MODE M");
+        AppendLog(ok ? LogLevel.Info : LogLevel.Warning, ok ? $"{source}：基础切换到手动，智能开关不变" : $"{source}：切换到手动失败");
+        return ok;
+    }
+
+    /// <summary>点挡位段或曲线页的“应用”：发 #BASE 序号 风速。智能开着也能用，输出仍由智能决定。</summary>
+    private async Task<bool> SwitchToGearAsync(GearProfile gear, string source)
+    {
+        if (!CanChangeBase() || BlockBaseChangeByTakeover())
+        {
+            return false;
+        }
+
+        string duty = gear.DutyPercent.ToString(CultureInfo.InvariantCulture);
+        bool ok = await SendControlCommandAsync($"#BASE {gear.No.ToString(CultureInfo.InvariantCulture)} {duty}");
+        AppendLog(
+            ok ? LogLevel.Info : LogLevel.Warning,
+            ok
+                ? $"{source}：基础切换到挡位 {gear.No}（{gear.Name} · {gear.DutyPercent}% · {gear.Rpm:N0} RPM），智能开关不变"
+                : $"{source}：应用挡位 {gear.No}（{gear.Name}）失败");
+        return ok;
+    }
+
+    /// <summary>
+    /// 改手动基准风速：智能开着时发 #BASE 0 风速（基础变成 MANUAL，输出仍由智能决定），
+    /// 否则发 #DUTY 风速，和原来一样立即生效。
+    /// </summary>
+    private async Task<bool> SetManualDutyAsync(int duty, string source)
+    {
+        duty = Math.Clamp(duty, 0, 100);
+        if (_noiseCalibrationRunning || !CanChangeBase() || BlockBaseChangeByTakeover())
+        {
+            return false;
+        }
+
+        string value = duty.ToString(CultureInfo.InvariantCulture);
+        bool smartOn = _deviceState is { SmartOn: true };
+        bool ok = await SendControlCommandAsync(smartOn ? $"#BASE 0 {value}" : $"#DUTY {value}");
+        if (ok)
+        {
+            // 用户自己改了基准，让智能调节在下一拍按新基准重新计算
+            _lastSmartSentDuty = null;
+            AppendLog(LogLevel.Info, smartOn ? $"{source}：手动基准改为 {duty}%（智能调节继续）" : $"{source}：手动风速改为 {duty}%");
+        }
+
+        return ok;
+    }
+
+    /// <summary>发 #SMART 1，并让引擎从设备当前输出限速续算（设备会把直控值设为当前输出，保持到第一条 #DUTY）。</summary>
+    private async Task<bool> SendSmartOnAsync()
+    {
+        bool ok = await SendControlCommandAsync("#SMART 1");
+        if (ok)
+        {
+            _lastSmartSentDuty = null;
+            _lastSmartDecision = null;
+            _smartEngine.ResumeFrom(_deviceState?.Duty ?? 0, SamplePeriodSeconds);
+        }
+
+        return ok;
+    }
+
+    /// <summary>接管结束或重连后让智能调节接着跑：reason 写明是什么触发的（连接对账、设备端操作…）。</summary>
+    private async Task ResumeSmartAfterTakeoverAsync(string reason)
+    {
+        bool ok = await SendSmartOnAsync();
+        AppendLog(
+            ok ? LogLevel.Info : LogLevel.Warning,
+            ok ? $"智能调节：{reason}，已恢复运行（#SMART 1）" : $"智能调节：{reason}，恢复失败");
+    }
+
+    /// <summary>
+    /// 切 AUTO（模式行的 AUTO 段和智能页的开关是同一个开关）。
+    /// 不在时间表下就是全局智能开关：#SMART 1 或 #SMART 0；接管中改的是该时段的智能开关，写入时间表后重发 #SCHED。
+    /// </summary>
+    private async Task SetSmartEnabledAsync(bool enabled, string source)
+    {
+        if (_noiseCalibrationRunning)
+        {
+            // 校准期间不允许切换智能调节，避免与阶梯下发互相抢控制权
+            SyncSmartEnabledCheckBox();
+            return;
+        }
+
+        bool connected = _serialClient.State == ConnectionState.Connected && _isEnhanced;
+        if (IsScheduleTakeoverActive)
+        {
+            if (_scheduleOccurrence is not { } occurrence || occurrence.Entry.SmartEnabled == enabled)
+            {
+                return;
+            }
+
+            await SetScheduleEntrySmartAsync(occurrence.Entry, enabled, source);
+            return;
+        }
+
+        if (Smart.Enabled == enabled)
+        {
+            return;
+        }
+
+        Smart.Enabled = enabled;
+        SaveLibraryLight();
+        AppendLog(
+            LogLevel.Info,
+            enabled
+                ? $"{source}：智能调节已开启（目标 {Smart.TargetTemperatureC}°C · {Smart.StrategyText}）"
+                : $"{source}：智能调节已关闭，设备回到基础");
+
+        // 点击后立刻按“即将生效”的状态点亮 AUTO、展开或收起智能风速行，不等 #SMART 的应答
+        BeginSmartOverride(enabled);
+        SyncSmartEnabledCheckBox();
+        UpdateModeButtonsFromState();
+        UpdateSmartUi();
+        RefreshTray();
+
+        bool ok = true;
+        if (connected)
+        {
+            if (enabled)
+            {
+                _smartEngine.Reset();
+                ok = await SendSmartOnAsync();
+            }
+            else
+            {
+                ok = await SendControlCommandAsync("#SMART 0");
+                _lastSmartSentDuty = null;
+            }
+        }
+
+        if (ok)
+        {
+            ShowNotice(enabled ? "已开启智能调节" : "已关闭智能调节", ToastTone.Success, "smart-toggle", source: "智能调节");
+        }
+        else
+        {
+            // 发送失败：开关回滚到设备实际状态并保存，避免“开关开着但 AUTO 不亮”的错误状态
+            bool actual = _deviceState is { } failedState ? failedState.SmartOn : !enabled;
+            Smart.Enabled = actual;
+            SaveLibraryLight();
+            ClearSmartOverride();
+            ShowNotice("切换智能失败，智能开关已按设备实际状态显示", ToastTone.Warning, "smart-toggle-fail", source: "智能调节");
+        }
+
+        SyncSmartEnabledCheckBox();
+        UpdateModeButtonsFromState();
+        UpdateCurveRow();
+        UpdateSmartUi();
+        RefreshTray();
+    }
+
+    /// <summary>
+    /// 改某个时段自己的智能开关并写入时间表：模式行的 AUTO 段在接管中、时间表行的“智能”开关共用这一处。
+    /// 第一次给这个时段打开智能时复制一份当时的全局设置作为它的配置，之后两者互不影响；
+    /// 这个时段正被接管时立刻重发 #SCHED，模式行、时间表行、智能页三处同步并提示。
+    /// </summary>
+    private async Task SetScheduleEntrySmartAsync(ScheduleEntry entry, bool enabled, string source)
+    {
+        if (enabled && entry.SmartConfig is null)
+        {
+            entry.SmartConfig = Smart.Clone();
+        }
+
+        entry.SmartEnabled = enabled;
+        SaveLibraryLight();
+        AppendLog(LogLevel.Info, $"{source}：时间表时段 {entry.WindowText} 的智能已{(enabled ? "开启" : "关闭")}，已写入时间表");
+
+        bool current = IsScheduleTakeoverActive && ReferenceEquals(_scheduleOccurrence?.Entry, entry);
+        bool connected = _serialClient.State == ConnectionState.Connected && _isEnhanced;
+        if (current)
+        {
+            // 接管中点 AUTO：立刻按“即将生效”切换 AUTO / SCHED+ 和智能风速行，不等 #SCHED 的应答
+            BeginSmartOverride(enabled);
+            SyncSmartEnabledCheckBox();
+            UpdateModeButtonsFromState();
+            UpdateSmartUi();
+            UpdateScheduleUi();
+            RefreshTray();
+        }
+
+        if (current && connected && _scheduleOccurrence is { } occurrence)
+        {
+            bool ok = await EnterScheduleTakeoverAsync(occurrence, source);
+            if (!ok)
+            {
+                // 重发失败：时段开关回滚到设备实际状态并保存，避免开关停在失败值
+                bool actual = _deviceState is { SchedOn: true } failedState ? failedState.SchedSmart : !enabled;
+                entry.SmartEnabled = actual;
+                SaveLibraryLight();
+                if (ReferenceEquals(_pendingScheduleEntry, entry))
+                {
+                    _pendingScheduleEntry = null;
+                }
+
+                ClearSmartOverride();
+                ShowNotice("该时段的智能开关下发失败，已按设备实际状态显示", ToastTone.Warning, "period-smart-fail", source: "时间表");
+                SyncSmartEnabledCheckBox();
+                UpdateModeButtonsFromState();
+                UpdateSmartUi();
+                UpdateScheduleUi();
+                RefreshTray();
+                return;
+            }
+        }
+
+        // 接管中的那一条改完要提示；其它时段只是在准备以后的配置，行上的开关本身就是反馈
+        if (current)
+        {
+            ShowNotice(enabled ? "本时段智能已开启，已写入时间表" : "本时段智能已关闭，已写入时间表", ToastTone.Success, "period-smart", source: "时间表");
+        }
+
+        SyncSmartEnabledCheckBox();
+        UpdateModeButtonsFromState();
+        UpdateSmartUi();
+        UpdateScheduleUi();
+    }
+
+    /// <summary>让智能页的开关跟上实际的智能开关（接管中是该时段的，否则是全局的）。</summary>
+    private void SyncSmartEnabledCheckBox()
+    {
+        if (SmartEnabledCheckBox is null)
+        {
+            return;
+        }
+
+        bool current = IsScheduleTakeoverActive
+            ? _scheduleOccurrence?.Entry.SmartEnabled == true
+            : Smart.Enabled;
+        bool previous = _smartUiLoading;
+        _smartUiLoading = true;
+        SmartEnabledCheckBox.IsChecked = current;
+        _smartUiLoading = previous;
+    }
+
+    /// <summary>
+    /// 点 SCHED：没在接管且当前有生效时段就交给时间表；已在接管就结束接管并回到接管前的状态，
+    /// 本时段不再接管；没有生效时段时提示。让出后再点可以重新交给时间表。
+    /// </summary>
+    private async Task ToggleScheduleTakeoverAsync(string source)
+    {
+        if (_noiseCalibrationRunning)
+        {
+            return;
+        }
+
+        if (IsScheduleTakeoverActive)
+        {
+            AppendLog(LogLevel.Info, $"{source}：结束时间表接管，本时段不再接管");
+            ShowNotice("已退出时间表模式", ToastTone.Warning, "sched-exit", source: "时间表");
+            await ExitScheduleTakeoverAsync(source, yieldPeriod: true);
             UpdateModeButtonsFromState();
             return;
         }
 
-        if (!_isEnhanced || _serialClient.State != ConnectionState.Connected)
+        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced || _deviceState is null)
         {
+            ShowNotice("设备未连接，无法交给时间表", ToastTone.Warning, "sched-offline", source: "时间表");
             return;
         }
 
-        if ((sender as FrameworkElement)?.Tag is not string tag)
+        // 让出后再点 SCHED：这一窗口重新交给时间表，所以已让出的时段在这里也算候选
+        ScheduleOccurrence? active = GetScheduleCandidate(DateTime.Now) ?? GetScheduleCandidate(DateTime.Now, includeYielded: true);
+        if (active is null)
         {
+            ShowNotice("当前没有生效中的时段", ToastTone.Warning, NoPeriodNoticeKey, source: "时间表");
             return;
         }
 
-        string command = tag == "M" ? "#MODE M" : $"#MODE {tag}";
-        bool ok = await _serialClient.SendCommandAsync(command);
+        _scheduleYieldKeys.Remove(ScheduleYieldKey(active));
+        AppendLog(LogLevel.Info, $"{source}：交给时间表");
+        await EnterScheduleTakeoverAsync(active, source);
+        UpdateModeButtonsFromState();
+    }
+
+    /// <summary>
+    /// 进入（或重新下发）时间表接管：目标是槽位发 #SCHED s 序号 末位，是挡位发 #SCHED d 风速 末位，
+    /// 末位是该时段的智能开关。连续接管只在第一个时段开始前记一次“接管前的智能开关”。
+    /// </summary>
+    private async Task<bool> EnterScheduleTakeoverAsync(ScheduleOccurrence occurrence, string source)
+    {
+        ScheduleEntry entry = occurrence.Entry;
+        if (!TryBuildScheduleCommand(entry, out string command, out string description))
+        {
+            AppendLog(LogLevel.Warning, $"时间表目标无效：{ScheduleTarget.Describe(entry.Target, _library)}");
+            return false;
+        }
+
+        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
+        {
+            if (_scheduleOccurrence is null)
+            {
+                _pendingScheduleEntry = entry;
+            }
+
+            UpdateScheduleUi();
+            return false;
+        }
+
+        bool newChain = !_scheduleChainActive;
+        bool entering = _scheduleOccurrence is null;
+        bool ok = await SendControlCommandAsync(command);
         if (!ok)
         {
-            AppendLog(LogLevel.Warning, $"模式切换指令发送失败: {command}");
-            UpdateModeButtonsFromState();
+            bool alreadyInTakeover = _scheduleOccurrence is not null;
+            if (!alreadyInTakeover)
+            {
+                _pendingScheduleEntry = entry;
+            }
+
+            AppendLog(
+                LogLevel.Warning,
+                alreadyInTakeover
+                    ? $"{source}：时间表重发失败（{description}），设备仍在该时段接管中，已按设备状态显示"
+                    : $"{source}：时间表下发失败（{description}），已记为待应用");
+            UpdateScheduleUi();
+            return false;
+        }
+
+        if (newChain)
+        {
+            _scheduleChainActive = true;
+            _preScheduleSmart = Smart.Enabled;
+        }
+
+        // 让出后再进来的情况：这一窗口重新算数
+        _scheduleYieldKeys.Remove(ScheduleYieldKey(occurrence));
+        _scheduleOccurrence = occurrence;
+        _appliedScheduleKey = occurrence.Key;
+        _pendingScheduleEntry = null;
+        _lastSmartSentDuty = null;
+        _lastSmartDecision = null;
+        // 接管标记一写入就点亮模式行：设备回显可能早于 #SCHED 的 ACK 续体，不能等下一次 #STATE
+        UpdateModeButtonsFromState();
+        // 智能页换成该时段的配置显示和改写
+        LoadSmartControls();
+
+        // 接管边界：引擎只换续算起点，样本和学习偏移都保留（E4、E21）
+        _smartEngine.ResumeFrom(_deviceState?.Duty ?? 0, SamplePeriodSeconds);
+
+        AppendLog(
+            LogLevel.Info,
+            $"{source}：时间表接管 {entry.DaysText} {entry.WindowText} → {description}{(entry.SmartEnabled ? "（该时段开智能）" : string.Empty)}");
+        // 连续时段直接切换、重发同一条、连接对账都不再提示；只有刚交给时间表时提示一次
+        if (entering && source != ReconcileSource)
+        {
+            ShowNotice("已交给时间表", ToastTone.Success, "sched-enter", source: "时间表");
+        }
+
+        if (entry.SmartEnabled)
+        {
+            // ACK 回来就先按该时段的配置算一拍并下发，不等下一个采样周期（E7）
+            await ApplySmartControlAsync(GetCurveTemperature(), CancellationToken.None, takeoverOverride: occurrence);
+        }
+
+        UpdateControlAvailability();
+        UpdateCurveRow();
+        UpdateSmartUi();
+        UpdateScheduleUi();
+        return true;
+    }
+
+    /// <summary>时间表目标的下发命令和说明；目标无效时返回 false。</summary>
+    private bool TryBuildScheduleCommand(ScheduleEntry entry, out string command, out string description)
+    {
+        command = string.Empty;
+        description = string.Empty;
+        if (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number))
+        {
+            return false;
+        }
+
+        string flag = entry.SmartEnabled ? "1" : "0";
+        if (kind == ScheduleTargetKind.Slot)
+        {
+            if (number < 1 || number > _library.Slots.Count)
+            {
+                return false;
+            }
+
+            command = $"#SCHED s{number.ToString(CultureInfo.InvariantCulture)} {flag}";
+            description = $"槽位 {number}（{_library.Slots[number - 1].Name}）";
+            return true;
+        }
+
+        if (_library.Gears.FirstOrDefault(g => g.No == number) is not { } gear)
+        {
+            return false;
+        }
+
+        string duty = gear.DutyPercent.ToString(CultureInfo.InvariantCulture);
+        command = $"#SCHED d{duty} {flag}";
+        description = $"挡位 {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM）";
+        return true;
+    }
+
+    /// <summary>
+    /// 退出时间表接管的唯一出口：时段结束、点 SCHED、取消启用、目标被删、连接对账都走这里。
+    /// 接管前智能开着就发 #SMART 1（协议保证它结束接管并保持输出），否则发 #SCHED 0。
+    /// 电脑自己发起时先清掉接管标记并留出回显窗口，随后的 sched 1→0 不会被当成设备端让出（E5）。
+    /// </summary>
+    private async Task ExitScheduleTakeoverAsync(string reason, bool yieldPeriod)
+    {
+        if (yieldPeriod)
+        {
+            YieldActivePeriods(DateTime.Now);
+        }
+
+        bool restoreSmart = _preScheduleSmart && _scheduleOccurrence is not null;
+        ClearScheduleTakeoverState();
+        AppendLog(LogLevel.Info, $"{reason}：时间表接管已结束");
+        UpdateControlAvailability();
+
+        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
+        {
             return;
         }
 
-        if (Smart.Enabled && tag != "M")
+        _scheduleExitInFlightUntil = DateTime.Now.Add(ScheduleExitEchoWindow);
+        bool ok;
+        if (restoreSmart)
         {
-            _smartModeArmed = false;
-            AppendLog(LogLevel.Info, "智能调节正在运行：将在下一次采样时接管为手动并下发修正后的 #DUTY");
+            ok = await SendSmartOnAsync();
         }
+        else
+        {
+            ok = await SendControlCommandAsync("#SCHED 0");
+        }
+
+        if (ok)
+        {
+            AppendLog(LogLevel.Info, restoreSmart ? $"{reason}：回到接管前的状态，智能调节继续" : $"{reason}：设备回到基础");
+        }
+        else
+        {
+            _scheduleExitInFlightUntil = DateTime.MinValue;
+            AppendLog(LogLevel.Warning, $"{reason}：退出时间表接管的指令发送失败");
+        }
+
+        UpdateModeButtonsFromState();
+        UpdateCurveRow();
+        UpdateSmartUi();
+        UpdateScheduleUi();
+        RefreshTray();
+    }
+
+    /// <summary>
+    /// 清掉电脑侧的接管标记，不动让出记录；设备的基础自己会保留。
+    /// 所有退出接管的路径都经过这里，所以智能页的参数控件也在这里换回全局配置。
+    /// </summary>
+    private void ClearScheduleTakeoverState()
+    {
+        _scheduleOccurrence = null;
+        _appliedScheduleKey = null;
+        _scheduleChainActive = false;
+        _scheduleExitInFlightUntil = DateTime.MinValue;
+        _lastSmartSentDuty = null;
+        _lastSmartDecision = null;
+        LoadSmartControls();
+        // 接管标记已清：模式行立刻按“不在接管”点亮，不等下一次设备状态
+        UpdateModeButtonsFromState();
+    }
+
+    /// <summary>
+    /// 正被接管的时段，它的目标刚被删除（调用处已先把那一条标成 TargetMissing）：退出接管并提示（E10）。
+    /// 退出走统一的方法，回到接管前的状态；这一条不再参与评估，直到用户在那一行重新选目标。
+    /// 噪音校准期间不动时间表：提示照给，退出交给校准结束后的第一次评估（它看到 TargetMissing 同样退出）。
+    /// </summary>
+    private async Task ExitTakeoverIfTargetDeletedAsync(string what)
+    {
+        if (!IsScheduleTakeoverActive || _scheduleOccurrence?.Entry.TargetMissing != true)
+        {
+            return;
+        }
+
+        if (_noiseCalibrationRunning)
+        {
+            ShowNotice($"时间表的目标（{what}）已删除，噪音校准结束后退出时间表接管", ToastTone.Warning, "target-deleted", source: "时间表");
+            return;
+        }
+
+        ShowNotice($"时间表的目标（{what}）已删除，已退出时间表接管", ToastTone.Warning, "target-deleted", source: "时间表");
+        await ExitScheduleTakeoverAsync($"时间表目标被删除（{what}）", yieldPeriod: false);
+    }
+
+    /// <summary>
+    /// 现在该由时间表接管的时段：启用、目标没被删、本窗口没让出（includeYielded 为真时已让出的也算）。
+    /// 重叠时与 ScheduleService.GetActive 一致，取最近开始的那条。
+    /// </summary>
+    private ScheduleOccurrence? GetScheduleCandidate(DateTime now, bool includeYielded = false)
+    {
+        ScheduleOccurrence? best = null;
+        foreach (ScheduleEntry entry in _library.Schedules)
+        {
+            if (!entry.Enabled ||
+                entry.TargetMissing ||
+                !entry.TryGetActiveWindow(now, out DateTime start, out DateTime end))
+            {
+                continue;
+            }
+
+            if (!includeYielded && _scheduleYieldKeys.Contains(ScheduleYieldKey(entry, start)))
+            {
+                continue;
+            }
+
+            if (best is null || start > best.Start)
+            {
+                best = new ScheduleOccurrence(entry, start, end);
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>让出标记按时段 Id 加窗口开始时间记（只在内存里，电脑重启后视为未让出）。</summary>
+    private static string ScheduleYieldKey(ScheduleEntry entry, DateTime windowStart) =>
+        string.Create(CultureInfo.InvariantCulture, $"{entry.Id}|{windowStart:yyyyMMddHHmm}");
+
+    private static string ScheduleYieldKey(ScheduleOccurrence occurrence) =>
+        ScheduleYieldKey(occurrence.Entry, occurrence.Start);
+
+    /// <summary>
+    /// 让出当前这个时间窗口：此刻生效的时段全部记上让出标记。
+    /// 重叠的时段一并记上，免得点 SCHED 或按键退出后，另一个重叠时段紧接着又接管；之后开始的时段照常。
+    /// </summary>
+    private void YieldActivePeriods(DateTime now)
+    {
+        foreach (ScheduleEntry entry in _library.Schedules)
+        {
+            if (entry.Enabled && !entry.TargetMissing && entry.TryGetActiveWindow(now, out DateTime start, out _))
+            {
+                _scheduleYieldKeys.Add(ScheduleYieldKey(entry, start));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 集中发通知：方案里凡写「提示」的地方都走这里，绿色 = 成功，琥珀 = 需要你知道，蓝色 = 告知。
+    /// 日志照写；主界面开着就弹浮窗，最小化或收在托盘时不补播，只把设备端操作记成未读并让图标闪动（E20）。
+    /// mergeKey 相同的连续通知在浮窗里合并成一条（调速键连按）。
+    /// source 是卡片顶部显示的来源文字（时间表、智能调节、设备端、系统等），具体值由各调用点按语义传入。
+    /// </summary>
+    private void ShowNotice(string text, ToastTone tone, string? mergeKey = null, bool deviceOrigin = false, bool writeLog = true, string source = "系统")
+    {
+        if (writeLog)
+        {
+            LogLevel level = tone switch
+            {
+                ToastTone.Success => LogLevel.Success,
+                ToastTone.Warning => LogLevel.Warning,
+                _ => LogLevel.Info
+            };
+            AppendLog(level, text);
+        }
+
+        bool open = IsMainWindowOpen;
+        _notifications.Notify(text, tone, markUnread: deviceOrigin && !open, source: source);
+        if (open)
+        {
+            ToastLayer.ShowToast(text, tone, mergeKey, source);
+        }
+        else if (deviceOrigin)
+        {
+            StartAttentionFlash();
+        }
+    }
+
+    /// <summary>主界面是否打开：最小化或收在托盘都算没打开（E20）。</summary>
+    private bool IsMainWindowOpen => IsVisible && WindowState != WindowState.Minimized;
+
+    /// <summary>设备端操作的通知在界面没打开时才需要引起注意：最小化闪任务栏，收在托盘闪托盘图标。</summary>
+    private void StartAttentionFlash()
+    {
+        if (IsMainWindowOpen)
+        {
+            return;
+        }
+
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowFlasher.Start(this);
+        }
+        else
+        {
+            _trayService.StartFlashing();
+        }
+    }
+
+    private void StopAttentionFlash()
+    {
+        WindowFlasher.Stop(this);
+        _trayService.StopFlashing();
+    }
+
+    /// <summary>主窗口显示状态变化：界面打开时停止闪动并停掉风速条动效（最小化不会改变 IsVisible，只能靠 StateChanged）。</summary>
+    private void OnMainWindowVisibilityChanged()
+    {
+        UpdateSmartSpeedAnimationState();
+        if (IsMainWindowOpen)
+        {
+            StopAttentionFlash();
+        }
+        else if (NotificationFlyout.IsOpen)
+        {
+            NotificationFlyout.IsOpen = false;
+        }
+    }
+
+    private void UpdateSmartSpeedAnimationState()
+    {
+        // 预设条的流动（FlowingGradientFill）只认这个全局开关；它自己按窗口状态暂停
+        FlowingGradientAnimation.IsEnabled = _settings.SmartSpeedAnimation;
+        if (SmartSpeedBar is null)
+        {
+            return;
+        }
+
+        // 智能条同时看设置值和主界面是否打开（最小化不会改变 IsVisible）
+        SmartSpeedBar.IsAnimationEnabled = _settings.SmartSpeedAnimation && IsMainWindowOpen;
+    }
+
+    private void NotificationBell_Click(object sender, RoutedEventArgs e)
+    {
+        bool open = !NotificationFlyout.IsOpen;
+        NotificationFlyout.IsOpen = open;
+        if (open)
+        {
+            // 打开面板即清除红点，列表保留
+            _notifications.MarkAllRead();
+        }
+    }
+
+    private void NotificationFlyout_ClearRequested(object sender, EventArgs e)
+    {
+        _notifications.Clear();
+    }
+
+    private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && _dragGear is not null)
+        {
+            EndGearDrag(false);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Escape && NotificationFlyout.IsOpen)
+        {
+            NotificationFlyout.IsOpen = false;
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>点通知面板外面关闭；点铃铛本身不算（它自己负责开关）。</summary>
+    private void MainWindow_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!NotificationFlyout.IsOpen || NotificationFlyout.IsMouseOver || NotificationBell.IsMouseOver)
+        {
+            return;
+        }
+
+        NotificationFlyout.IsOpen = false;
+    }
+
+    /// <summary>一个采样周期的秒数：引擎续算时第一拍的时间差。</summary>
+    private double SamplePeriodSeconds => Math.Clamp(_settings.RefreshIntervalSeconds, 1, 30);
+
+    /// <summary>智能是否在设备上生效：全局智能在跑，或时间表接管中且该时段开了智能。</summary>
+    private static bool IsSmartActive(CoolerDeviceState state) =>
+        state.SmartOn || (state.SchedOn && state.SchedSmart);
+
+    /// <summary>基础的文字：槽位 2/3 BALANCED、挡位 2 中（60%）、手动 45%。</summary>
+    private string DescribeBase(CoolerDeviceState state)
+    {
+        if (!state.IsManual)
+        {
+            string name = state.SlotNumber >= 1 && state.SlotNumber <= state.Slots.Count
+                ? $" {state.Slots[state.SlotNumber - 1].Name}"
+                : string.Empty;
+            return $"槽位 {state.SlotNumber}/{state.SlotCount}{name}";
+        }
+
+        if (state.GearNumber > 0)
+        {
+            GearProfile? gear = _library.Gears.FirstOrDefault(g => g.No == state.GearNumber);
+            return gear is null
+                ? $"挡位 {state.GearNumber}（{state.ManualDuty}%）"
+                : $"挡位 {state.GearNumber} {gear.Name}（{state.ManualDuty}%）";
+        }
+
+        return $"手动 {state.ManualDuty}%";
+    }
+
+    /// <summary>
+    /// 顶部状态条、托盘悬停和日志共用的“基础 + 附加”文字。校准时只显示 CALIB 或 AMBIENT。
+    /// compact 为真时用与 OLED 一致的紧凑写法（2/3 BALANCED+、SCHED+、GEAR、MANUAL），托盘有 63 字符上限。
+    /// </summary>
+    private string DescribeControlState(CoolerDeviceState state, bool compact)
+    {
+        if (state.Calibration == 1)
+        {
+            return "CALIB";
+        }
+
+        if (state.Calibration == 2)
+        {
+            return "AMBIENT";
+        }
+
+        bool smart = IsSmartActiveForUi(state);
+        bool schedSmart = EffectiveSmartOverride ?? state.SchedSmart;
+        string smartMark = smart ? "+" : string.Empty;
+        if (state.SchedOn)
+        {
+            if (compact)
+            {
+                return $"SCHED{smartMark}";
+            }
+
+            string target = _scheduleOccurrence is { } current
+                ? $" · 目标 {ScheduleTarget.Describe(current.Entry.Target, _library)}"
+                : string.Empty;
+            return $"时间表接管{target}{(schedSmart ? "（该时段开智能）" : string.Empty)}";
+        }
+
+        if (compact)
+        {
+            if (state.IsManual)
+            {
+                return state.GearNumber > 0 ? $"GEAR{smartMark}" : $"MANUAL{smartMark}";
+            }
+
+            string slotName = state.SlotNumber >= 1 && state.SlotNumber <= state.Slots.Count
+                ? $" {state.Slots[state.SlotNumber - 1].Name}"
+                : string.Empty;
+            return $"{state.SlotNumber}/{state.SlotCount}{slotName}{smartMark}";
+        }
+
+        string basis = DescribeBase(state);
+        return smart ? $"{basis} + 智能调节" : basis;
     }
 
     private void UpdateCurveRow()
     {
+        if (IsScheduleTakeoverActive && _scheduleOccurrence is { } takeoverEntry)
+        {
+            UpdateCurveRowForTakeover(takeoverEntry);
+            return;
+        }
+
         if (_deviceState?.IsManual == true)
         {
-            CurveProfileNameText.Text = "手动模式";
-            CurveSummaryText.Text = "不执行自动曲线";
+            CurveProfileNameText.Text = DescribeBase(_deviceState);
+            CurveSummaryText.Text = _deviceState.SmartOn
+                ? "固定风速 · 智能调节在此基础上计算"
+                : "固定风速，不执行自动曲线";
             return;
         }
 
@@ -1280,8 +2938,11 @@ public partial class MainWindow : Window
         {
             if (_serialClient.State == ConnectionState.Connected && !_isEnhanced)
             {
-                CurveProfileNameText.Text = "旧固件";
-                CurveSummaryText.Text = "仅温度回传，刷入增强固件后可调控";
+                bool rejected = _serialClient.IsFirmwareRejected;
+                CurveProfileNameText.Text = rejected ? "固件过旧" : "检测中";
+                CurveSummaryText.Text = rejected
+                    ? "固件版本过旧，请先升级固件；连接保留，但不会下发任何指令"
+                    : "正在确认固件版本…";
                 return;
             }
 
@@ -1311,6 +2972,47 @@ public partial class MainWindow : Window
 
         CurveProfileNameText.Text = "--";
         CurveSummaryText.Text = string.Empty;
+    }
+
+    /// <summary>
+    /// 时间表接管期间，「曲线」一行显示该时段的目标：槽位显示该槽位的曲线，挡位显示挡位风速；
+    /// 接管结束后 UpdateCurveRow 会回到设备基础。
+    /// </summary>
+    private void UpdateCurveRowForTakeover(ScheduleOccurrence occurrence)
+    {
+        ScheduleEntry entry = occurrence.Entry;
+        if (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number))
+        {
+            CurveProfileNameText.Text = "时间表目标";
+            CurveSummaryText.Text = ScheduleTarget.Describe(entry.Target, _library);
+            return;
+        }
+
+        if (kind == ScheduleTargetKind.Slot &&
+            number >= 1 &&
+            number <= _library.Slots.Count)
+        {
+            SlotAssignment slot = _library.Slots[number - 1];
+            CurveProfile? profile = _library.GetProfile(slot.ProfileId);
+            CurveProfileNameText.Text = profile?.Name ?? slot.Name;
+            CurveSummaryText.Text = profile is null || string.Equals(profile.Name, slot.Name, StringComparison.Ordinal)
+                ? $"槽位 {number} · {slot.Name} · 时间表目标"
+                : $"槽位 {number} · {slot.Name}（{profile.Name}）· 时间表目标";
+            return;
+        }
+
+        if (kind == ScheduleTargetKind.Gear &&
+            _library.Gears.FirstOrDefault(g => g.No == number) is { } gear)
+        {
+            CurveProfileNameText.Text = $"挡位 {gear.No} · {gear.Name}";
+            CurveSummaryText.Text = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{gear.DutyPercent}% · {gear.Rpm:N0} RPM · 时间表目标");
+            return;
+        }
+
+        CurveProfileNameText.Text = "时间表目标";
+        CurveSummaryText.Text = ScheduleTarget.Describe(entry.Target, _library);
     }
 
     // === 曲线与挡位页 ===
@@ -1580,6 +3282,10 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// 删除挡位后整理时间表目标（E10）：目标是它的条目标“目标已删除”，保留原目标键等用户重选，不再停用也不改指别的挡位；
+    /// 目标排在它后面的条目跟着改成新序号，已经标了“目标已删除”的条目连原目标键也不动。正被接管的时段目标被删：退出接管并提示。
+    /// </summary>
     private void RemapGearTargets(int removedIndex)
     {
         if (removedIndex < 0)
@@ -1589,7 +3295,8 @@ public partial class MainWindow : Window
 
         foreach (ScheduleEntry entry in _library.Schedules)
         {
-            if (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) ||
+            if (entry.TargetMissing ||
+                !ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) ||
                 kind != ScheduleTargetKind.Gear)
             {
                 continue;
@@ -1598,8 +3305,7 @@ public partial class MainWindow : Window
             int oldIndex = number - 1;
             if (oldIndex == removedIndex)
             {
-                entry.Enabled = false;
-                entry.Target = ScheduleTarget.GearKey(1);
+                entry.TargetMissing = true;
             }
             else if (oldIndex > removedIndex)
             {
@@ -1607,25 +3313,16 @@ public partial class MainWindow : Window
             }
         }
 
-        if (Smart.BaseGearNumber > 0)
-        {
-            int oldIndex = Smart.BaseGearNumber - 1;
-            if (oldIndex == removedIndex)
-            {
-                Smart.BaseGearNumber = 0;
-            }
-            else if (oldIndex > removedIndex)
-            {
-                Smart.BaseGearNumber--;
-            }
-        }
-
         RebuildScheduleTargets();
-        RebuildSmartBaseCombo();
+        _ = ExitTakeoverIfTargetDeletedAsync("挡位");
         UpdateScheduleUi();
         UpdateSmartUi();
     }
 
+    /// <summary>
+    /// 删除或拖动排序槽位后整理时间表目标（E10）：目标槽位还在的改成新序号；被删的标“目标已删除”，
+    /// 保留原目标键等用户重选，之后排序也不动它。正被接管的时段目标被删：退出接管并提示。
+    /// </summary>
     private void RemapSlotTargets(IReadOnlyList<SlotRowViewModel>? oldOrder)
     {
         if (oldOrder is null || oldOrder.Count == 0)
@@ -1641,7 +3338,8 @@ public partial class MainWindow : Window
 
         foreach (ScheduleEntry entry in _library.Schedules)
         {
-            if (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) ||
+            if (entry.TargetMissing ||
+                !ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) ||
                 kind != ScheduleTargetKind.Slot)
             {
                 continue;
@@ -1660,28 +3358,12 @@ public partial class MainWindow : Window
             }
             else
             {
-                // 目标槽位被删除：停用该条时间表，避免静默指向另一条曲线。
-                entry.Enabled = false;
-                entry.Target = ScheduleTarget.SlotKey(1);
-            }
-        }
-
-        if (Smart.BaseSlotNumber > 0)
-        {
-            int oldIndex = Smart.BaseSlotNumber - 1;
-            if (oldIndex >= 0 && oldIndex < oldOrder.Count &&
-                newIndex.TryGetValue(oldOrder[oldIndex], out int updated))
-            {
-                Smart.BaseSlotNumber = updated + 1;
-            }
-            else
-            {
-                Smart.BaseSlotNumber = 0;
+                entry.TargetMissing = true;
             }
         }
 
         RebuildScheduleTargets();
-        RebuildSmartBaseCombo();
+        _ = ExitTakeoverIfTargetDeletedAsync("槽位");
         UpdateScheduleUi();
         UpdateSmartUi();
     }
@@ -1910,14 +3592,324 @@ public partial class MainWindow : Window
             PreserveActiveSlotAfterReorder(_slotDragOriginalOrder);
             RemapSlotTargets(_slotDragOriginalOrder);
             CommitSlots("槽位顺序已更新");
+            _libraryPersistDeferred = false;
+            _librarySaveTimer.Stop();
         }
         else if (!commit && wasActive && _slotDragOriginalOrder is not null)
         {
             RestoreSlotOrder(_slotDragOriginalOrder);
+            FlushDeferredLibrarySave();
         }
 
         _slotDragOriginalOrder = null;
         CurveSlotListBox.ReleaseMouseCapture();
+    }
+
+    private static FrameworkElement? FindGearDragHandle(object? source)
+    {
+        DependencyObject? current = source as DependencyObject;
+        while (current is not null)
+        {
+            if (current is FrameworkElement { Tag: "GearDragHandle" } handle)
+            {
+                return handle;
+            }
+
+            if (current is ItemsControl)
+            {
+                break;
+            }
+
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return null;
+    }
+
+    private void GearItemsControl_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_curveUiLoading || e.ChangedButton != MouseButton.Left)
+        {
+            return;
+        }
+
+        if (FindGearDragHandle(e.OriginalSource)?.DataContext is not GearProfile gear)
+        {
+            return;
+        }
+
+        _dragGear = gear;
+        _gearDragStartPoint = e.GetPosition(GearItemsControl);
+        if (GearItemsControl.ItemContainerGenerator.ContainerFromItem(gear) is FrameworkElement container)
+        {
+            Point origin = container.TranslatePoint(new Point(0, 0), GearItemsControl);
+            _gearDragGrabOffset = new Point(
+                _gearDragStartPoint.X - origin.X,
+                _gearDragStartPoint.Y - origin.Y);
+        }
+        else
+        {
+            _gearDragGrabOffset = new Point(24, 22);
+        }
+
+        _gearDragOriginalOrder = _library.Gears.ToList();
+        _gearDragActive = false;
+        GearItemsControl.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void GearItemsControl_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (_dragGear is null)
+        {
+            return;
+        }
+
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            EndGearDrag(false);
+            return;
+        }
+
+        Point position = e.GetPosition(GearItemsControl);
+        if (!_gearDragActive)
+        {
+            if (Math.Abs(position.X - _gearDragStartPoint.X) < 4 &&
+                Math.Abs(position.Y - _gearDragStartPoint.Y) < 4)
+            {
+                return;
+            }
+
+            BeginGearDrag();
+        }
+
+        // 拖出挡位表范围视为取消，和槽位拖动的手感一致
+        if (_gearDragActive &&
+            (position.X < 0 || position.Y < 0 ||
+             position.X > GearItemsControl.ActualWidth || position.Y > GearItemsControl.ActualHeight))
+        {
+            EndGearDrag(false);
+            e.Handled = true;
+            return;
+        }
+
+        _gearDragAdorner?.SetPosition(new Point(
+            position.X - _gearDragGrabOffset.X,
+            position.Y - _gearDragGrabOffset.Y));
+
+        int target = GetGearDropIndex(position);
+        int current = _library.Gears.IndexOf(_dragGear);
+        if (target >= 0 && target != current)
+        {
+            _library.Gears.Move(current, target);
+            if (GearItemsControl.ItemContainerGenerator.ContainerFromItem(_dragGear) is FrameworkElement item)
+            {
+                item.Opacity = 0.35;
+            }
+        }
+
+        e.Handled = true;
+    }
+
+    private void GearItemsControl_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_dragGear is null)
+        {
+            return;
+        }
+
+        EndGearDrag(true);
+        e.Handled = true;
+    }
+
+    private void GearItemsControl_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (_dragGear is not null)
+        {
+            EndGearDrag(false);
+        }
+    }
+
+    private void BeginGearDrag()
+    {
+        if (_dragGear is null)
+        {
+            return;
+        }
+
+        _gearDragActive = true;
+        _gearDragRowElement = GearItemsControl.ItemContainerGenerator.ContainerFromItem(_dragGear) as FrameworkElement;
+        _gearDragLayer = AdornerLayer.GetAdornerLayer(GearItemsControl) ?? AdornerLayer.GetAdornerLayer(this);
+        if (_gearDragRowElement is null || _gearDragLayer is null)
+        {
+            return;
+        }
+
+        _gearDragAdorner = new RowDragAdorner(GearItemsControl, _gearDragRowElement);
+        _gearDragLayer.Add(_gearDragAdorner);
+        _gearDragRowElement.Opacity = 0.35;
+    }
+
+    private int GetGearDropIndex(Point position)
+    {
+        int count = _library.Gears.Count;
+        if (count == 0)
+        {
+            return -1;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            if (GearItemsControl.ItemContainerGenerator.ContainerFromIndex(i) is FrameworkElement item)
+            {
+                Point top = item.TranslatePoint(new Point(0, 0), GearItemsControl);
+                double middle = top.Y + item.ActualHeight / 2;
+                if (position.Y < middle)
+                {
+                    return i;
+                }
+            }
+        }
+
+        return count - 1;
+    }
+
+    private void EndGearDrag(bool commit)
+    {
+        GearProfile? gear = _dragGear;
+        _dragGear = null;
+        bool wasActive = _gearDragActive;
+        _gearDragActive = false;
+
+        if (_gearDragAdorner is not null && _gearDragLayer is not null)
+        {
+            _gearDragLayer.Remove(_gearDragAdorner);
+        }
+
+        _gearDragAdorner = null;
+        _gearDragLayer = null;
+
+        if (_gearDragRowElement is not null)
+        {
+            _gearDragRowElement.Opacity = 1.0;
+            _gearDragRowElement = null;
+        }
+
+        if (commit && wasActive && gear is not null && _gearDragOriginalOrder is { } oldOrder)
+        {
+            for (int i = 0; i < _library.Gears.Count; i++)
+            {
+                _library.Gears[i].No = i + 1;
+            }
+
+            RemapGearOrderTargets(oldOrder);
+            // 目标已是新序号：接管中目标是挡位时，模式行和曲线行立即跟着刷新，不等下一次 #STATE
+            UpdateModeButtonsFromState();
+            UpdateCurveRow();
+            QueueGearReorderResync(oldOrder);
+            AppendLog(LogLevel.Info, "软件操作：挡位顺序已更新");
+            SaveGearChanges("挡位顺序已更新");
+            // 提交时 SaveGearChanges 已经完整落盘，清掉拖动期间积压的轻量保存
+            _libraryPersistDeferred = false;
+            _librarySaveTimer.Stop();
+        }
+        else if (!commit && wasActive && _gearDragOriginalOrder is not null)
+        {
+            RestoreGearOrder(_gearDragOriginalOrder);
+            FlushDeferredLibrarySave();
+        }
+
+        _gearDragOriginalOrder = null;
+        GearItemsControl.ReleaseMouseCapture();
+    }
+
+    private void RestoreGearOrder(IReadOnlyList<GearProfile> order)
+    {
+        if (order.Count != _library.Gears.Count)
+        {
+            return;
+        }
+
+        for (int i = 0; i < order.Count; i++)
+        {
+            int current = _library.Gears.IndexOf(order[i]);
+            if (current >= 0 && current != i)
+            {
+                _library.Gears.Move(current, i);
+            }
+        }
+
+        for (int i = 0; i < _library.Gears.Count; i++)
+        {
+            _library.Gears[i].No = i + 1;
+        }
+    }
+
+    /// <summary>挡位拖动排序后，时间表里目标是挡位的条目跟着改成新序号（目标已删除的条目不动）。</summary>
+    private void RemapGearOrderTargets(IReadOnlyList<GearProfile> oldOrder)
+    {
+        if (oldOrder.Count == 0)
+        {
+            return;
+        }
+
+        foreach (ScheduleEntry entry in _library.Schedules)
+        {
+            if (entry.TargetMissing ||
+                !ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) ||
+                kind != ScheduleTargetKind.Gear ||
+                number < 1 ||
+                number > oldOrder.Count)
+            {
+                continue;
+            }
+
+            GearProfile gear = oldOrder[number - 1];
+            int newIndex = _library.Gears.IndexOf(gear);
+            if (newIndex >= 0)
+            {
+                entry.Target = ScheduleTarget.GearKey(newIndex + 1);
+            }
+        }
+
+        RebuildScheduleTargets();
+        UpdateScheduleUi();
+        UpdateSmartUi();
+    }
+
+    /// <summary>
+    /// 挡位拖动排序后设备该怎么改记（E8 的同一机制）：设备基础来自某个挡位时，
+    /// 按这个挡位在旧表里的位置找到它，再算新序号；不在接管/校准中时立刻发 #BASE 新序号 风速，
+    /// 否则留在 _pendingGearResync 里，等条件满足后由每帧状态补发。
+    /// 上一条还没发成时设备仍停在它的起点（或前一条改到的序号）上，报上来的序号是前一套表的坐标，
+    /// 改记要接在它后面算（同 QueueGearResync）：目标是上一条要改到的那个挡位在这次排序后的序号。
+    /// </summary>
+    private void QueueGearReorderResync(IReadOnlyList<GearProfile> oldOrder)
+    {
+        if (_deviceState is not { } state || !state.IsManual)
+        {
+            return;
+        }
+
+        GearResync? previous = _pendingGearResync;
+        int fromNo = previous is { } pending ? pending.NewGearNo : state.GearNumber;
+        if (fromNo <= 0 || fromNo > oldOrder.Count)
+        {
+            return;
+        }
+
+        GearProfile lit = oldOrder[fromNo - 1];
+        int newNo = _library.Gears.IndexOf(lit) + 1;
+        if (newNo <= 0 || newNo == fromNo)
+        {
+            return;
+        }
+
+        _pendingGearResync = previous is { } ahead
+            ? new GearResync(ahead.OldGearNo, newNo, ahead.Duty, ahead.AfterGearNo)
+            : new GearResync(state.GearNumber, newNo, state.ManualDuty);
+        _gearResyncAttempts = 0;
+        _ = FlushGearResyncAsync();
     }
 
     private void RenumberCurveSlots()
@@ -1950,7 +3942,6 @@ public partial class MainWindow : Window
         bool saved = CurveLibraryStore.Save(_library);
         RebuildModeButtons();
         RebuildScheduleTargets();
-        RebuildSmartBaseCombo();
         UpdateScheduleUi();
         UpdateCurveRow();
         UpdateSyncBanner();
@@ -2280,7 +4271,6 @@ public partial class MainWindow : Window
 
         bool saved = CurveLibraryStore.Save(_library);
         RebuildScheduleTargets();
-        RebuildSmartBaseCombo();
         UpdateScheduleUi();
         UpdateCurveRow();
         UpdateSyncBanner();
@@ -2319,6 +4309,8 @@ public partial class MainWindow : Window
         }
 
         int removedIndex = _library.Gears.IndexOf(gear);
+        // 要在改动挡位列表之前算：设备上报的 gear 还是旧序号
+        GearResync? resync = GearResyncForRemovedGear(removedIndex);
         _library.Gears.Remove(gear);
         for (int i = 0; i < _library.Gears.Count; i++)
         {
@@ -2327,6 +4319,7 @@ public partial class MainWindow : Window
 
         RemapGearTargets(removedIndex);
         SaveGearChanges("挡位已删除");
+        QueueGearResync(resync, removedIndex);
     }
 
     private void GearNameBox_LostFocus(object sender, RoutedEventArgs e)
@@ -2412,14 +4405,196 @@ public partial class MainWindow : Window
         {
             gear.Rpm = rpm;
             SaveGearChanges($"挡位已更新为 {duty}% · {rpm:N0} RPM");
+            _ = SyncGearEditToDeviceAsync(gear);
+        }
+    }
+
+    /// <summary>
+    /// 挡位的占空比改了之后让设备跟着用新值（C16、E9）：时间表接管中以它为目标的时段重发 #SCHED d新值 原来的末位；
+    /// 不在接管时，设备正以它为基础（上报的 gear 序号对得上）就补发 #BASE 序号 新风速——智能开着时输出仍由智能决定，
+    /// 设备记住的基础风速已经是新值。没连接或在校准中就只存本地。
+    /// </summary>
+    private async Task SyncGearEditToDeviceAsync(GearProfile gear)
+    {
+        if (!_isEnhanced ||
+            _serialClient.State != ConnectionState.Connected ||
+            _deviceState is null ||
+            _noiseCalibrationRunning)
+        {
+            return;
+        }
+
+        if (IsScheduleTakeoverActive)
+        {
+            if (_scheduleOccurrence is { } current && IsGearTarget(current.Entry, gear.No))
+            {
+                AppendLog(LogLevel.Info, $"软件操作：接管目标挡位 {gear.No} 改为 {gear.DutyPercent}%，重发 #SCHED");
+                await EnterScheduleTakeoverAsync(current, "软件操作");
+            }
+
+            return;
+        }
+
+        if (_deviceState is { IsManual: true, GearNumber: var lit } && lit == gear.No)
+        {
+            string no = gear.No.ToString(CultureInfo.InvariantCulture);
+            string dutyText = gear.DutyPercent.ToString(CultureInfo.InvariantCulture);
+            bool ok = await SendControlCommandAsync($"#BASE {no} {dutyText}");
+            AppendLog(
+                ok ? LogLevel.Info : LogLevel.Warning,
+                ok
+                    ? $"软件操作：点亮的挡位 {no} 已改为 {dutyText}%（#BASE {no} {dutyText}）"
+                    : $"挡位 {no} 的新风速下发失败，设备仍是旧值");
+        }
+    }
+
+    /// <summary>时间表条目的目标是不是这个挡位。</summary>
+    private static bool IsGearTarget(ScheduleEntry entry, int gearNo) =>
+        ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) &&
+        kind == ScheduleTargetKind.Gear &&
+        number == gearNo;
+
+    /// <summary>
+    /// 删除挡位后设备该怎么改记（E8），要在挡位列表改动之前算：设备当前基础来自挡位时，
+    /// 被删的正是它就保持风速、改记成自定义手动（#BASE 0 风速）；它排在被删的后面就把序号前移一位（#BASE 新序号 风速）。
+    /// </summary>
+    private GearResync? GearResyncForRemovedGear(int removedIndex)
+    {
+        if (_deviceState is not { IsManual: true, GearNumber: > 0 and var deviceGear } state ||
+            removedIndex < 0 ||
+            removedIndex + 1 > _library.Gears.Count)
+        {
+            return null;
+        }
+
+        if (deviceGear == removedIndex + 1)
+        {
+            return new GearResync(deviceGear, 0, state.ManualDuty);
+        }
+
+        return deviceGear > removedIndex + 1
+            ? new GearResync(deviceGear, deviceGear - 1, state.ManualDuty)
+            : null;
+    }
+
+    /// <summary>
+    /// 连接时按设备上报的 man 和 gear 核对（评审 P9、固件自述的风险 6）：设备记的挡位序号在表里不存在，
+    /// 就改成自定义手动（#BASE 0 原风速）；挡位存在但风速和表里不一致，就按表里的风速补发 #BASE。
+    /// 一致或设备是自定义手动时什么都不做。接管中交给每帧状态的补发时机，不打断接管。
+    /// </summary>
+    private void QueueGearCheckFromDevice(CoolerDeviceState state)
+    {
+        if (!state.IsManual || state.GearNumber <= 0)
+        {
+            return;
+        }
+
+        GearProfile? gear = _library.Gears.FirstOrDefault(g => g.No == state.GearNumber);
+        if (gear is not null && gear.DutyPercent == state.ManualDuty)
+        {
+            return;
+        }
+
+        _pendingGearResync = gear is null
+            ? new GearResync(state.GearNumber, 0, state.ManualDuty)
+            : new GearResync(state.GearNumber, gear.No, gear.DutyPercent);
+        _gearResyncAttempts = 0;
+        _ = FlushGearResyncAsync();
+    }
+
+    /// <summary>
+    /// 记下欠设备的 #BASE 并马上试一次；接管中不能发（E8），发不了的留着，之后每帧状态到来时条件满足再补。
+    /// 上一条还没发成时设备仍停在它的起点上（或刚被它改到新序号），这一次的改记要接在它后面算，不能各算各的。
+    /// </summary>
+    private void QueueGearResync(GearResync? resync, int removedIndex)
+    {
+        if (_pendingGearResync is { } previous)
+        {
+            // 上一条要改到的序号同样受这一次删除影响：正是被删的那个就成了自定义手动，排在后面的再前移一位
+            int ahead = previous.NewGearNo;
+            int chained = ahead == 0 ? 0
+                : ahead == removedIndex + 1 ? 0
+                : ahead > removedIndex + 1 ? ahead - 1
+                : ahead;
+            resync = new GearResync(previous.OldGearNo, chained, previous.Duty, ahead);
+        }
+
+        if (resync is null)
+        {
+            return;
+        }
+
+        _pendingGearResync = resync;
+        _gearResyncAttempts = 0;
+        _ = FlushGearResyncAsync();
+    }
+
+    /// <summary>
+    /// 把设备记住的挡位序号对回电脑的挡位表（E8）：不在时间表接管中、不在校准中、已连接时才发 #BASE。
+    /// 设备的基础已经不是旧序号那个挡位（例如接管期间被按键改过）就作废；连发 3 次失败也作废并记日志。
+    /// </summary>
+    private async Task FlushGearResyncAsync()
+    {
+        if (_pendingGearResync is not { } pending ||
+            _gearResyncInFlight ||
+            IsScheduleTakeoverActive ||
+            _noiseCalibrationRunning ||
+            !_isEnhanced ||
+            _serialClient.State != ConnectionState.Connected)
+        {
+            return;
+        }
+
+        if (_deviceState is not { IsManual: true, GearNumber: var deviceGear })
+        {
+            _pendingGearResync = null;
+            return;
+        }
+
+        // 设备还在起点上，或者前一条补发已生效、停在了它改到的序号上，都对得上
+        if (deviceGear != pending.OldGearNo &&
+            (pending.AfterGearNo == 0 || deviceGear != pending.AfterGearNo))
+        {
+            _pendingGearResync = null;
+            return;
+        }
+
+        _gearResyncInFlight = true;
+        try
+        {
+            string command = $"#BASE {pending.NewGearNo.ToString(CultureInfo.InvariantCulture)} {pending.Duty.ToString(CultureInfo.InvariantCulture)}";
+            bool ok = await SendControlCommandAsync(command);
+            if (ok)
+            {
+                // 发送期间又排进来新的一条（接着又删了挡位）时保留新的，下一帧状态到来再补
+                if (_pendingGearResync == pending)
+                {
+                    _pendingGearResync = null;
+                }
+
+                AppendLog(
+                    LogLevel.Info,
+                    pending.NewGearNo == 0
+                        ? $"软件操作：挡位已删除，设备保持 {pending.Duty}%，基础改记为手动（{command}）"
+                        : $"软件操作：挡位重新编号，设备的基础改记为挡位 {pending.NewGearNo}（{command}）");
+            }
+            else if (_pendingGearResync == pending && ++_gearResyncAttempts >= 3)
+            {
+                _pendingGearResync = null;
+                AppendLog(LogLevel.Warning, $"挡位重新编号后的 {command} 连续 3 次下发失败，已放弃；重新应用一次挡位即可对上");
+            }
+        }
+        finally
+        {
+            _gearResyncInFlight = false;
         }
     }
 
     private void SaveGearChanges(string message)
     {
         bool saved = CurveLibraryStore.Save(_library);
+        RebuildModeButtons();
         RebuildScheduleTargets();
-        RebuildSmartBaseCombo();
         UpdateScheduleUi();
         UpdateCurveStatus(saved ? $"{message} · 已保存本地" : $"{message} · 本地保存失败，请检查磁盘/权限");
     }
@@ -2432,6 +4607,10 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// 曲线页挡位的“应用”等于点模式行的挡位段：走统一的切换入口发 #BASE，
+    /// 智能开着也能用（输出仍由智能决定），接管中只提示，校准中拒绝。
+    /// </summary>
     private async Task ApplyGearAsync(GearProfile gear)
     {
         if (_noiseCalibrationRunning)
@@ -2440,77 +4619,94 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (Smart.Enabled)
-        {
-            UpdateCurveStatus("智能调节运行中，请先关闭智能调节再应用挡位");
-            return;
-        }
-
-        if (!_isEnhanced || _serialClient.State != ConnectionState.Connected)
+        if (!_isEnhanced || _serialClient.State != ConnectionState.Connected || _deviceState is null)
         {
             UpdateCurveStatus($"设备未连接，无法应用挡位 {gear.Name}");
             return;
         }
 
-        int duty = gear.DutyPercent;
-        bool modeOk = await _serialClient.SendCommandAsync("#MODE M");
-        bool dutyOk = modeOk &&
-                      await _serialClient.SendCommandAsync("#DUTY " + duty.ToString(CultureInfo.InvariantCulture));
-        if (!modeOk || !dutyOk)
+        if (await SwitchToGearAsync(gear, "软件操作"))
         {
-            UpdateCurveStatus($"挡位 {gear.Name} 下发失败");
-            AppendLog(LogLevel.Warning, $"挡位 {gear.Name} 下发失败（#MODE M / #DUTY {duty}）");
+            UpdateCurveTempStatus();
+            UpdateCurveStatus($"已应用挡位 {gear.Name}：{gear.DutyPercent}% · {gear.Rpm:N0} RPM → #BASE {gear.No} {gear.DutyPercent}");
             return;
         }
 
-        _lastDutyCycle = duty;
-        _lastRpm = FanCurve.DutyToRpm(duty);
-        _lastSmartSentDuty = null;
-        SetDutySliderValue(duty);
-        DutyValueText.Text = $"{duty}%";
-            SetRpmDisplays(duty, _lastRpm);
-        _rebuildingModeButtons = true;
-        foreach (object child in ModeButtonsPanel.Children)
-        {
-            if (child is RadioButton { Tag: "M" } manualButton)
-            {
-                manualButton.IsChecked = true;
-            }
-        }
-
-        _rebuildingModeButtons = false;
-        UpdateCurveTempStatus();
-        UpdateCurveStatus($"已应用挡位 {gear.Name}：手动模式 · {gear.DutyPercent}% · {gear.Rpm:N0} RPM → #DUTY {duty}");
-        AppendLog(LogLevel.Info, $"挡位 {gear.Name} 已应用：手动模式 / {gear.DutyPercent}% · {gear.Rpm:N0} RPM → #DUTY {duty}");
+        // 接管中被锁定时统一的入口已经弹过提示，这里只把页面状态写清楚
+        UpdateCurveStatus(IsScheduleTakeoverActive
+            ? "当前被时间表接管，点 SCHED 结束接管后再切换"
+            : $"挡位 {gear.Name} 下发失败");
     }
 
     // === 智能调节 ===
 
+    /// <summary>
+    /// 当前生效的智能配置：时间表接管中是该时段的配置，否则是全局 Smart。
+    /// 接管中该时段还没有配置时（没开过智能）先按全局的显示，要写入时用 SmartConfigForEdit。
+    /// </summary>
+    private SmartControlSettings EffectiveSmart =>
+        IsScheduleTakeoverActive && _scheduleOccurrence?.Entry.SmartConfig is { } periodConfig ? periodConfig : Smart;
+
+    /// <summary>
+    /// 智能页的参数要写进哪份配置：接管中写进该时段的配置（还没有就复制一份当时的全局设置），否则写全局 Smart。
+    /// 写进去的值下一次计算就用；接管结束后换回全局配置，两边互不影响。
+    /// </summary>
+    private SmartControlSettings SmartConfigForEdit()
+    {
+        if (!IsScheduleTakeoverActive || _scheduleOccurrence is not { } current)
+        {
+            return Smart;
+        }
+
+        current.Entry.SmartConfig ??= Smart.Clone();
+        return current.Entry.SmartConfig;
+    }
+
     private void InitializeSmartPage()
     {
-        _smartUiLoading = true;
-        SmartTargetSlider.Value = Smart.TargetTemperatureC;
-        SmartTargetValueText.Text = Smart.TargetText;
-        SmartHysteresisText.Text = string.Create(CultureInfo.InvariantCulture, $"{Smart.HysteresisC} °C");
-        SmartEnabledCheckBox.IsChecked = Smart.Enabled;
-        SmartLearningCheckBox.IsChecked = Smart.LearningEnabled;
-        SmartNoiseAwareCheckBox.IsChecked = Smart.NoiseAwareEnabled;
-        SmartFilterComboBox.SelectedIndex = Smart.SpikeFilterSamples switch
-        {
-            <= 0 => 0,
-            >= 5 => 2,
-            _ => 1
-        };
-        SmartRiseBox.Text = Smart.MaxRisePercentPerSecond.ToString("0.#", CultureInfo.InvariantCulture);
-        SmartFallBox.Text = Smart.MaxFallPercentPerSecond.ToString("0.#", CultureInfo.InvariantCulture);
-        ApplyStrategySelection();
-        RebuildScheduleTargets();
-        RebuildSmartBaseCombo();
+        LoadSmartControls();
         _smartUiLoading = false;
         UpdateSmartUi();
     }
 
-    private void ApplyStrategySelection()
+    /// <summary>
+    /// 把智能页的参数控件重新装载为当前生效配置：接管开始、接管结束和进入智能页时调用。
+    /// 装载期间置 _smartUiLoading，控件事件不会反过来写配置；开关不在这里装，由 SyncSmartEnabledCheckBox 同步。
+    /// </summary>
+    private void LoadSmartControls()
+    {
+        if (SmartTargetSlider is null)
+        {
+            return;
+        }
+
+        SmartControlSettings config = EffectiveSmart;
+        bool previousLoading = _smartUiLoading;
+        _smartUiLoading = true;
+        try
+        {
+            SmartTargetSlider.Value = config.TargetTemperatureC;
+            SmartTargetValueText.Text = config.TargetText;
+            SmartHysteresisText.Text = string.Create(CultureInfo.InvariantCulture, $"{config.HysteresisC} °C");
+            SmartLearningCheckBox.IsChecked = config.LearningEnabled;
+            SmartNoiseAwareCheckBox.IsChecked = config.NoiseAwareEnabled;
+            SmartFilterComboBox.SelectedIndex = config.SpikeFilterSamples switch
+            {
+                <= 0 => 0,
+                >= 5 => 2,
+                _ => 1
+            };
+            SmartRiseBox.Text = config.MaxRisePercentPerSecond.ToString("0.#", CultureInfo.InvariantCulture);
+            SmartFallBox.Text = config.MaxFallPercentPerSecond.ToString("0.#", CultureInfo.InvariantCulture);
+            ApplyStrategySelection(config.Strategy);
+        }
+        finally
+        {
+            _smartUiLoading = previousLoading;
+        }
+    }
+
+    private void ApplyStrategySelection(SmartStrategy strategy)
     {
         if (SmartStrategyPanel is null)
         {
@@ -2521,11 +4717,12 @@ public partial class MainWindow : Window
         {
             if (child is RadioButton button)
             {
-                button.IsChecked = string.Equals(button.Tag?.ToString(), Smart.Strategy.ToString(), StringComparison.Ordinal);
+                button.IsChecked = string.Equals(button.Tag?.ToString(), strategy.ToString(), StringComparison.Ordinal);
             }
         }
     }
 
+    /// <summary>智能页的开关和模式行的 AUTO 段是同一个开关，都走 SetSmartEnabledAsync。</summary>
     private async void SmartEnabled_Changed(object sender, RoutedEventArgs e)
     {
         if (_smartUiLoading || SmartEnabledCheckBox is null)
@@ -2533,45 +4730,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_noiseCalibrationRunning)
-        {
-            // 校准期间不允许切换智能调节，避免与阶梯下发互相抢控制权
-            _smartUiLoading = true;
-            SmartEnabledCheckBox.IsChecked = Smart.Enabled;
-            _smartUiLoading = false;
-            return;
-        }
-
-        bool enabled = SmartEnabledCheckBox.IsChecked == true;
-        if (Smart.Enabled == enabled)
-        {
-            return;
-        }
-
-        Smart.Enabled = enabled;
-        _smartEngine.Reset();
-        _smartModeArmed = false;
-        _lastSmartSentDuty = null;
-        _lastSmartDecision = null;
-        if (enabled && _deviceState is { IsManual: false, SlotNumber: >= 1 })
-        {
-            _smartBaseSlot = _deviceState.SlotNumber;
-        }
-
-        CurveLibraryStore.SaveLight(_library);
-
-        if (enabled)
-        {
-            AppendLog(LogLevel.Info, $"智能调节已启用：目标 {Smart.TargetTemperatureC}°C · {Smart.StrategyText} · 基准 {DescribeSmartBase()}");
-        }
-        else
-        {
-            AppendLog(LogLevel.Info, "智能调节已关闭，恢复基础曲线");
-            await RestoreBaseAsync("关闭智能调节");
-        }
-
-        UpdateSmartUi();
-        UpdateCurveRow();
+        await SetSmartEnabledAsync(SmartEnabledCheckBox.IsChecked == true, "软件操作");
     }
 
     private void SmartTargetSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -2581,8 +4740,9 @@ public partial class MainWindow : Window
             return;
         }
 
-        Smart.TargetTemperatureC = (int)Math.Round(e.NewValue);
-        SmartTargetValueText.Text = Smart.TargetText;
+        SmartControlSettings config = SmartConfigForEdit();
+        config.TargetTemperatureC = (int)Math.Round(e.NewValue);
+        SmartTargetValueText.Text = config.TargetText;
         _smartEngine.ResetRamp();
         PersistLibrarySoon();
         UpdateSmartUi();
@@ -2595,12 +4755,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!Enum.TryParse(tag, out SmartStrategy strategy) || Smart.Strategy == strategy)
+        SmartControlSettings config = SmartConfigForEdit();
+        if (!Enum.TryParse(tag, out SmartStrategy strategy) || config.Strategy == strategy)
         {
             return;
         }
 
-        Smart.Strategy = strategy;
+        config.Strategy = strategy;
         _smartEngine.ResetRamp();
         PersistLibrarySoon();
         UpdateSmartUi();
@@ -2619,12 +4780,13 @@ public partial class MainWindow : Window
             2 => 5,
             _ => 3
         };
-        if (Smart.SpikeFilterSamples == samples)
+        SmartControlSettings config = SmartConfigForEdit();
+        if (config.SpikeFilterSamples == samples)
         {
             return;
         }
 
-        Smart.SpikeFilterSamples = samples;
+        config.SpikeFilterSamples = samples;
         _smartEngine.Reset();
         PersistLibrarySoon();
         UpdateSmartUi();
@@ -2646,13 +4808,14 @@ public partial class MainWindow : Window
 
         value = Math.Clamp(value, 1, 30);
         box.Text = value.ToString("0.#", CultureInfo.InvariantCulture);
+        SmartControlSettings config = SmartConfigForEdit();
         if (isRise)
         {
-            Smart.MaxRisePercentPerSecond = value;
+            config.MaxRisePercentPerSecond = value;
         }
         else
         {
-            Smart.MaxFallPercentPerSecond = value;
+            config.MaxFallPercentPerSecond = value;
         }
 
         PersistLibrarySoon();
@@ -2675,7 +4838,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        Smart.LearningEnabled = SmartLearningCheckBox.IsChecked == true;
+        SmartConfigForEdit().LearningEnabled = SmartLearningCheckBox.IsChecked == true;
         PersistLibrarySoon();
         UpdateSmartUi();
     }
@@ -2687,53 +4850,20 @@ public partial class MainWindow : Window
             return;
         }
 
-        Smart.NoiseAwareEnabled = SmartNoiseAwareCheckBox.IsChecked == true;
+        SmartConfigForEdit().NoiseAwareEnabled = SmartNoiseAwareCheckBox.IsChecked == true;
         _smartEngine.ResetRamp();
         _lastSmartSentDuty = null;
         PersistLibrarySoon();
         UpdateSmartUi();
     }
 
-    private void SmartBase_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_smartUiLoading || SmartBaseCombo?.SelectedValue is not string key)
-        {
-            return;
-        }
-
-        if (string.Equals(key, "AUTO", StringComparison.Ordinal))
-        {
-            Smart.BaseSlotNumber = 0;
-            Smart.BaseGearNumber = 0;
-        }
-        else if (ScheduleTarget.TryParse(key, out ScheduleTargetKind kind, out int number))
-        {
-            Smart.BaseSlotNumber = kind == ScheduleTargetKind.Slot ? number : 0;
-            Smart.BaseGearNumber = kind == ScheduleTargetKind.Gear ? number : 0;
-        }
-
-        _smartEngine.ResetRamp();
-        PersistLibrarySoon();
-        UpdateSmartUi();
-    }
-
+    /// <summary>清零偏移：只清当前生效配置的学习偏移，槽位和挡位两种基准都一样，设备不回基准。</summary>
     private void SmartResetOffset_Click(object sender, RoutedEventArgs e)
     {
-        Smart.LearningOffsetPercent = 0;
+        SmartConfigForEdit().LearningOffsetPercent = 0;
         _smartEngine.ResetRamp();
-        CurveLibraryStore.SaveLight(_library);
-        AppendLog(LogLevel.Info, "学习偏移已清零");
-        UpdateSmartUi();
-    }
-
-    private async void SmartRestoreBase_Click(object sender, RoutedEventArgs e)
-    {
-        Smart.LearningOffsetPercent = 0;
-        _smartEngine.Reset();
-        _lastSmartSentDuty = null;
-        _lastSmartDecision = null;
-        CurveLibraryStore.SaveLight(_library);
-        await RestoreBaseAsync("恢复基础曲线");
+        SaveLibraryLight();
+        AppendLog(LogLevel.Info, IsScheduleTakeoverActive ? "学习偏移已清零（时间表时段的配置）" : "学习偏移已清零");
         UpdateSmartUi();
     }
 
@@ -2742,28 +4872,75 @@ public partial class MainWindow : Window
         await ApplySmartControlAsync(GetCurveTemperature(), CancellationToken.None);
     }
 
-    private async Task ApplySmartControlAsync(float? temperatureC, CancellationToken ct)
+    /// <summary>
+    /// 基准风速条开始拖动（Thumb 的 DragStarted 里调用，接线在监控页拆成两条风速条之后）。
+    /// 之后采样循环跳过智能计算：智能开着时设备保持当前风速，不会一边拖一边被智能改回去。
+    /// 必须和 EndBaseDutyDragAsync 成对调用。
+    /// </summary>
+    private void BeginBaseDutyDrag()
     {
-        if (!Smart.Enabled || _isPaused || _noiseCalibrationRunning)
+        if (_baseDutyDragging)
         {
             return;
         }
 
-        if (_appliedScheduleKey is not null || _pendingScheduleEntry is not null)
+        _baseDutyDragging = true;
+        UpdateSmartUi();
+    }
+
+    /// <summary>
+    /// 基准风速条松手后的恢复（新基准已经用 #BASE 同步给设备之后调用，baseDuty 是刚下发的新基准）：
+    /// 清掉拖动标志；全局智能开着时引擎只换续算起点——ResumeFrom，第一拍按一个采样周期的升降速限额过渡，
+    /// 尖峰过滤和学习偏移都保留（E4）；然后立刻按新基准算一拍，不等下一个采样周期
+    /// （设备对新基准的回显可能还没到，所以把新基准直接告诉这一拍）。
+    /// 智能关着或已断开时只清标志，设备按新基准出风，不需要恢复。
+    /// </summary>
+    private async Task EndBaseDutyDragAsync(int baseDuty)
+    {
+        if (!_baseDutyDragging)
         {
-            UpdateSmartUi(null, "时间表生效中，智能调节暂停");
             return;
         }
 
-        if (_serialClient.State != ConnectionState.Connected)
+        _baseDutyDragging = false;
+        if (_deviceState is { SmartOn: true } state)
+        {
+            _lastSmartSentDuty = null;
+            _smartEngine.ResumeFrom(state.Duty, SamplePeriodSeconds);
+            await ApplySmartControlAsync(GetCurveTemperature(), CancellationToken.None, baseDutyOverride: baseDuty);
+        }
+
+        UpdateSmartUi();
+    }
+
+    /// <summary>
+    /// 智能调节的一拍：设备 smart 为 1（全局智能）或 sched 为 1 且该时段开了智能时才计算并发 #DUTY，
+    /// 不再切换设备模式。takeoverOverride 用于 #SCHED 的 ACK 已到、状态回显还没到的那一帧；
+    /// baseDutyOverride 用于基准风速条刚松手、设备还没报回新基准的那一拍。
+    /// </summary>
+    private async Task ApplySmartControlAsync(
+        float? temperatureC,
+        CancellationToken ct,
+        ScheduleOccurrence? takeoverOverride = null,
+        int? baseDutyOverride = null)
+    {
+        CoolerDeviceState? state = _deviceState;
+        if (_isPaused ||
+            _baseDutyDragging ||
+            _noiseCalibrationRunning ||
+            state is null ||
+            _serialClient.State != ConnectionState.Connected ||
+            !_isEnhanced)
+        {
+            return;
+        }
+
+        // 时间表接管中用该时段自己的配置，其余时候用全局配置
+        ScheduleEntry? periodEntry = takeoverOverride?.Entry ?? (state.SchedOn ? _scheduleOccurrence?.Entry : null);
+        bool running = state.SmartOn || (state.SchedOn && state.SchedSmart) || takeoverOverride is not null;
+        if (!running)
         {
             UpdateSmartUi();
-            return;
-        }
-
-        if (!_isEnhanced)
-        {
-            UpdateSmartUi(null, "设备未报告增强协议，智能调节未下发");
             return;
         }
 
@@ -2773,35 +4950,23 @@ public partial class MainWindow : Window
             return;
         }
 
-        int baseDuty = ResolveSmartBaseDuty(temperatureC.Value);
-        SmartDecision decision = _smartEngine.Evaluate(Smart, temperatureC, baseDuty, DateTime.Now, _noiseProfile);
+        SmartControlSettings settings = periodEntry?.SmartConfig ?? Smart;
+        // 不在接管时设备报的基础可能落后一帧，拖动松手的那一拍用电脑刚下发的新基准
+        int baseDuty = periodEntry is null && baseDutyOverride is int draggedBase
+            ? draggedBase
+            : ResolveBaseDuty(temperatureC.Value, state, periodEntry);
+        SmartDecision decision = _smartEngine.Evaluate(settings, temperatureC, baseDuty, DateTime.Now, _noiseProfile);
 
-        if (_smartBaseSlot <= 0 && _deviceState is { IsManual: false, SlotNumber: >= 1 })
+        // 学习偏移写回当前生效的那份配置
+        if (Math.Abs(decision.NextLearningOffsetPercent - settings.LearningOffsetPercent) >= 0.01)
         {
-            _smartBaseSlot = _deviceState.SlotNumber;
-        }
-
-        if (Math.Abs(decision.NextLearningOffsetPercent - Smart.LearningOffsetPercent) >= 0.01)
-        {
-            Smart.LearningOffsetPercent = decision.NextLearningOffsetPercent;
+            settings.LearningOffsetPercent = decision.NextLearningOffsetPercent;
             PersistLibrarySoon();
         }
 
-        if (_deviceState?.IsManual != true || !_smartModeArmed)
-        {
-            bool modeOk = await _serialClient.SendCommandAsync("#MODE M", ct);
-            _smartModeArmed = modeOk;
-            _lastSmartSentDuty = null;
-            if (!modeOk)
-            {
-                UpdateSmartUi(decision, "切换到手动模式失败");
-                return;
-            }
-        }
-
+        // 直控时输出就是电脑最后一次下发的值；设备报的不是它（例如刚恢复运行）就重发一帧
         bool sent = false;
-        bool deviceDutyDiffers = _deviceState is { IsManual: true } && _deviceState.Duty != decision.Duty;
-        if (_lastSmartSentDuty != decision.Duty || deviceDutyDiffers)
+        if (_lastSmartSentDuty != decision.Duty || state.Duty != decision.Duty)
         {
             bool dutyOk = await _serialClient.SendCommandAsync(
                 "#DUTY " + decision.Duty.ToString(CultureInfo.InvariantCulture), ct);
@@ -2809,141 +4974,85 @@ public partial class MainWindow : Window
             {
                 sent = true;
                 _lastSmartSentDuty = decision.Duty;
-                _lastDutyCycle = decision.Duty;
-                _lastRpm = FanCurve.DutyToRpm(decision.Duty);
             }
         }
 
         UpdateSmartUi(decision, null, sent);
     }
 
-    private int ResolveSmartBaseDuty(float temperatureC)
+    /// <summary>
+    /// 智能调节的基准值：槽位取曲线在当前温度下的值，挡位和手动取设备上报的固定风速；
+    /// 时间表接管中取该时段的目标（槽位目标按曲线，挡位目标按挡位风速）。
+    /// 风速条和智能页也用这个方法，保证三处看到的基准一致。
+    /// </summary>
+    private int ResolveBaseDuty(float temperatureC, CoolerDeviceState state, ScheduleEntry? takeoverTarget)
     {
-        if (Smart.BaseGearNumber > 0 &&
-            _library.Gears.FirstOrDefault(g => g.No == Smart.BaseGearNumber) is GearProfile gear)
+        int slot = 0;
+        int? fixedDuty = null;
+        if (takeoverTarget is not null &&
+            ScheduleTarget.TryParse(takeoverTarget.Target, out ScheduleTargetKind kind, out int number))
         {
-            return gear.DutyPercent;
-        }
-
-        int slot = ResolveSmartBaseSlotNumber();
-        if (slot >= 1 && slot <= _library.Slots.Count)
-        {
-            CurveProfile? profile = _library.GetProfile(_library.Slots[slot - 1].ProfileId);
-            if (profile is not null)
+            if (kind == ScheduleTargetKind.Slot)
             {
-                return FanCurve.RpmToDuty(FanCurve.Evaluate(profile.Points, temperatureC));
+                slot = number;
+            }
+            else if (_library.Gears.FirstOrDefault(g => g.No == number) is { } targetGear)
+            {
+                fixedDuty = targetGear.DutyPercent;
             }
         }
+        else if (state.IsManual)
+        {
+            fixedDuty = state.ManualDuty;
+        }
+        else
+        {
+            slot = state.SlotNumber;
+        }
 
-        return _lastDutyCycle ?? _deviceState?.Duty ?? 0;
+        if (fixedDuty.HasValue)
+        {
+            return fixedDuty.Value;
+        }
+
+        IReadOnlyList<FanCurvePoint>? points = GetSlotPoints(state, slot);
+        return points is null
+            ? state.Duty
+            : FanCurve.RpmToDuty(FanCurve.Evaluate(points, temperatureC));
     }
 
-    private int ResolveSmartBaseSlotNumber()
+    /// <summary>槽位的曲线点：优先用设备上报的那份（设备实际按它出风），没有再退回本地曲线库。</summary>
+    private IReadOnlyList<FanCurvePoint>? GetSlotPoints(CoolerDeviceState? state, int slotNumber)
     {
-        if (Smart.BaseSlotNumber > 0)
+        if (state is not null && slotNumber >= 1 && slotNumber <= state.Slots.Count)
         {
-            return Smart.BaseSlotNumber;
+            return state.Slots[slotNumber - 1].Points;
         }
 
-        if (_deviceState is { IsManual: false, SlotNumber: >= 1 })
+        if (slotNumber >= 1 && slotNumber <= _library.Slots.Count)
         {
-            return _deviceState.SlotNumber;
+            return _library.GetProfile(_library.Slots[slotNumber - 1].ProfileId)?.Points;
         }
 
-        if (_smartBaseSlot > 0)
-        {
-            return _smartBaseSlot;
-        }
-
-        return _library.Slots.Count > 0 ? 1 : 0;
+        return null;
     }
 
+    /// <summary>智能页「基准」一行的文字：当前基础；时间表接管中显示该时段的目标。</summary>
     private string DescribeSmartBase()
     {
-        if (Smart.BaseGearNumber > 0)
+        if (_deviceState is not { } state)
         {
-            GearProfile? gear = _library.Gears.FirstOrDefault(g => g.No == Smart.BaseGearNumber);
-            return gear is null ? "挡位已失效" : $"挡位 {gear.No} · {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM）";
+            return "设备未连接";
         }
 
-        int slot = ResolveSmartBaseSlotNumber();
-        if (slot >= 1 && slot <= _library.Slots.Count)
+        if (IsScheduleTakeoverActive && _scheduleOccurrence is { } current)
         {
-            SlotAssignment assignment = _library.Slots[slot - 1];
-            CurveProfile? profile = _library.GetProfile(assignment.ProfileId);
-            return profile is null
-                ? $"槽位 {slot} · {assignment.Name}"
-                : $"槽位 {slot} · {assignment.Name}（{profile.Name}）";
+            return $"时间表目标：{ScheduleTarget.Describe(current.Entry.Target, _library)}";
         }
 
-        return "当前占空比";
-    }
-
-    private async Task RestoreBaseAsync(string reason)
-    {
-        if (_noiseCalibrationRunning)
-        {
-            return;
-        }
-
-        _smartModeArmed = false;
-        _lastSmartSentDuty = null;
-        _lastSmartDecision = null;
-
-        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
-        {
-            if (Smart.BaseGearNumber > 0 &&
-                _library.Gears.FirstOrDefault(g => g.No == Smart.BaseGearNumber) is GearProfile pendingGear)
-            {
-                _pendingRestoreMode = new RestoreMode(true, 0, pendingGear.DutyPercent);
-            }
-            else
-            {
-                int pendingSlot = ResolveSmartBaseSlotNumber();
-                if (pendingSlot >= 1)
-                {
-                    _pendingRestoreMode = new RestoreMode(false, pendingSlot, 0);
-                }
-            }
-
-            _pendingRestoreReason = reason;
-            AppendLog(LogLevel.Info, $"{reason}：设备未连接，已记为待恢复");
-            UpdateSmartUi();
-            return;
-        }
-
-        if (Smart.BaseGearNumber > 0 &&
-            _library.Gears.FirstOrDefault(g => g.No == Smart.BaseGearNumber) is GearProfile gear)
-        {
-            bool modeOk = await _serialClient.SendCommandAsync("#MODE M");
-            bool dutyOk = modeOk && await _serialClient.SendCommandAsync(
-                "#DUTY " + gear.DutyPercent.ToString(CultureInfo.InvariantCulture));
-            _smartModeArmed = modeOk;
-            _lastSmartSentDuty = dutyOk ? gear.DutyPercent : null;
-            AppendLog(
-                dutyOk ? LogLevel.Info : LogLevel.Warning,
-                dutyOk
-                    ? $"{reason}：已恢复挡位 {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM / #DUTY {gear.DutyPercent}）"
-                    : $"{reason}：恢复挡位 {gear.Name} 失败");
-            UpdateSmartUi();
-            return;
-        }
-
-        int slot = ResolveSmartBaseSlotNumber();
-        if (slot >= 1 && slot <= _library.Slots.Count)
-        {
-            bool ok = await _serialClient.SendCommandAsync("#MODE " + slot.ToString(CultureInfo.InvariantCulture));
-            AppendLog(
-                ok ? LogLevel.Info : LogLevel.Warning,
-                ok
-                    ? $"{reason}：已恢复基础曲线 槽位 {slot}（{_library.Slots[slot - 1].Name}）"
-                    : $"{reason}：恢复基础曲线 槽位 {slot} 失败");
-            UpdateSmartUi();
-            return;
-        }
-
-        AppendLog(LogLevel.Warning, $"{reason}：没有可恢复的基础槽位");
-        UpdateSmartUi();
+        return state.IsManual
+            ? $"{DescribeBase(state)}（固定风速）"
+            : $"{DescribeBase(state)}（按曲线）";
     }
 
     private void UpdateSmartUi(SmartDecision? decision = null, string? note = null, bool sent = false)
@@ -2962,26 +5071,50 @@ public partial class MainWindow : Window
             decision = _lastSmartDecision;
         }
 
-        bool pausedBySchedule = Smart.Enabled &&
-                                (_appliedScheduleKey is not null || _pendingScheduleEntry is not null);
+        // 接管中的“智能开关”和参数都是该时段的，其余时候是全局的；是否在运行看设备上报
+        bool takeover = IsScheduleTakeoverActive;
+        SmartControlSettings config = EffectiveSmart;
+        bool enabled = takeover ? _scheduleOccurrence?.Entry.SmartEnabled == true : Smart.Enabled;
+        // 智能页的开关和模式行的 AUTO 段是同一个开关，接管开始、结束时跟着换
+        SyncSmartEnabledCheckBox();
         bool smartConnected = _serialClient.State == ConnectionState.Connected;
-        SmartStateText.Text = !Smart.Enabled
-            ? "已关闭"
-            : pausedBySchedule
-                ? "已暂停（时间表生效）"
-                : smartConnected
-                    ? "运行中"
-                    : "已启用（等待连接）";
-        SmartStateText.Foreground = !Smart.Enabled
-            ? (Brush)FindResource("TextMutedBrush")
-            : pausedBySchedule || !smartConnected
+        bool running = smartConnected && _deviceState is { } device && IsSmartActiveForUi(device);
+        bool dragging = running && _baseDutyDragging;
+        SmartStateText.Text = dragging
+            ? "拖动基准中（智能暂停）"
+            : running
+                ? (takeover ? "运行中（时间表时段）" : "运行中")
+                : !enabled
+                    ? (takeover ? "已挂起（本时段未开智能）" : "已关闭")
+                    : smartConnected
+                        ? "已启用（等待设备确认）"
+                        : "已启用（等待连接）";
+        SmartStateText.Foreground = running && !dragging
+            ? new SolidColorBrush(Color.FromRgb(52, 211, 153))
+            : enabled
                 ? new SolidColorBrush(Color.FromRgb(245, 158, 11))
-                : new SolidColorBrush(Color.FromRgb(52, 211, 153));
+                : (Brush)FindResource("TextMutedBrush");
 
-        string smartPauseSuffix = pausedBySchedule ? " · 时间表生效时暂停" : string.Empty;
+        // 常驻提示：时间表接管中，这一页显示和改写的都是该时段的配置
+        if (SmartTakeoverBanner is not null)
+        {
+            if (takeover && _scheduleOccurrence is { } current)
+            {
+                string target = ScheduleTarget.Describe(current.Entry.Target, _library);
+                SmartTakeoverBanner.Visibility = Visibility.Visible;
+                SmartTakeoverText.Text = current.Entry.SmartEnabled
+                    ? $"由时间表接管：{current.Entry.WindowText} → {target}。该时段正按自己的智能配置运行；这里改动的参数写入该时段并立即生效，接管结束后换回全局配置。"
+                    : $"由时间表接管：{current.Entry.WindowText} → {target}。该时段未开智能，设备按目标出风，全局智能挂起到接管结束；现在改动的参数写入该时段的配置，打开该时段的智能开关后生效。";
+            }
+            else
+            {
+                SmartTakeoverBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+
         SmartTargetHintText.Text = string.Create(
             CultureInfo.InvariantCulture,
-            $"目标 {Smart.TargetTemperatureC}°C · 迟滞 ±{Smart.HysteresisC}°C · {Smart.StrategyText}{smartPauseSuffix}");
+            $"目标 {config.TargetTemperatureC}°C · 迟滞 ±{config.HysteresisC}°C · {config.StrategyText}");
 
         float? temp = GetCurveTemperature();
         if (decision is not null && !double.IsNaN(decision.FilteredTemperatureC))
@@ -3005,21 +5138,26 @@ public partial class MainWindow : Window
                 : "当前 --°C";
             SmartBaseText.Text = $"基准：{DescribeSmartBase()}";
             SmartOutputText.Text = "输出 --";
-            SmartEffectiveText.Text = $"有效目标 {Smart.TargetTemperatureC}°C";
-            SmartNoteText.Text = note ?? (Smart.Enabled ? "等待有效温度" : "启用后由 PC 计算并下发占空比");
+            SmartEffectiveText.Text = $"有效目标 {config.TargetTemperatureC}°C";
+            SmartNoteText.Text = note ?? (running ? "等待有效温度" : "启用后由 PC 计算并下发占空比");
         }
 
-        SmartOffsetText.Text = $"学习偏移 {Smart.OffsetText}";
+        if (dragging)
+        {
+            SmartNoteText.Text = "正在拖动预设风速：智能暂停计算，设备保持当前风速；松手后按新的预设继续";
+        }
+
+        SmartOffsetText.Text = $"学习偏移 {config.OffsetText}";
         SmartDeviceText.Text = _deviceState is null
             ? (_serialClient.State == ConnectionState.Connected ? "设备状态等待中" : "设备未连接")
-            : $"设备：{(_deviceState.IsManual ? "手动" : $"槽位 {_deviceState.SlotNumber}")} · {_deviceState.Duty}% · {_deviceState.SlotCount} 个自动槽位";
+            : $"设备：{DescribeControlState(_deviceState, compact: false)} · {_deviceState.Duty}% · {_deviceState.SlotCount} 个自动槽位";
 
         int? noiseCeiling = _noiseProfile is { IsUsable: true } profile
             ? profile.QuietCeilingDuty
             : null;
         if (SmartNoiseHintText is not null)
         {
-            SmartNoiseHintText.Text = !Smart.NoiseAwareEnabled
+            SmartNoiseHintText.Text = !config.NoiseAwareEnabled
                 ? "已关闭：静音优先使用固定 92% 上限"
                 : noiseCeiling is int hintCeiling
                     ? $"使用实测拐点 {hintCeiling}% 作为静音上限（误差 ≥ 8°C 自动解除）"
@@ -3028,13 +5166,13 @@ public partial class MainWindow : Window
 
         if (SmartNoiseText is not null)
         {
-            if (!Smart.NoiseAwareEnabled)
+            if (!config.NoiseAwareEnabled)
             {
                 SmartNoiseText.Text = "噪音上限：已关闭（固定 92%）";
             }
             else if (noiseCeiling is int ceiling)
             {
-                string active = Smart.Strategy == SmartStrategy.QuietFirst &&
+                string active = config.Strategy == SmartStrategy.QuietFirst &&
                                 decision?.NoiseCeilingDuty is int applied
                     ? $" · 当前生效 {applied}%"
                     : string.Empty;
@@ -3048,11 +5186,7 @@ public partial class MainWindow : Window
             }
         }
 
-        if (pausedBySchedule)
-        {
-            SmartNoteText.Text = "时间表时段生效：智能调节暂停，结束后自动恢复。";
-        }
-
+        UpdateSpeedBars();
         UpdateSyncBadge();
     }
 
@@ -3279,25 +5413,27 @@ public partial class MainWindow : Window
         }
 
         CancellationTokenSource cts = BeginNoiseOperation("准备测环境底噪...");
-        bool deviceReady = _serialClient.State == ConnectionState.Connected && _isEnhanced;
-        RestoreMode? restore = deviceReady ? CaptureRestoreMode() : null;
+        bool deviceReady = _serialClient.State == ConnectionState.Connected && _isEnhanced && _deviceState is not null;
 
         try
         {
             if (deviceReady)
             {
                 NoiseProgressText.Text = "风扇停转中（约 5 秒）...";
-                bool modeOk = await _serialClient.SendCommandAsync("#MODE M", cts.Token);
-                bool dutyOk = modeOk &&
-                              await _serialClient.SendCommandAsync("#DUTY 0", cts.Token);
+                bool calOk = await BeginNoiseTakeoverAsync(2, cts.Token);
+                bool dutyOk = calOk && await _serialClient.SendCommandAsync("#DUTY 0", cts.Token);
                 if (!dutyOk)
                 {
-                    ShowNoiseMessage("无法让风扇停转（#MODE M / #DUTY 0 下发失败），环境底噪可能包含风扇声。", NoiseMessageTone.Warning);
+                    ShowNoiseMessage("无法让风扇停转（#CAL 2 / #DUTY 0 下发失败），环境底噪可能包含风扇声。", NoiseMessageTone.Warning);
                 }
                 else
                 {
                     await Task.Delay(TimeSpan.FromSeconds(5), cts.Token);
                 }
+            }
+            else if (_serialClient.State == ConnectionState.Connected && _serialClient.IsFirmwareRejected)
+            {
+                ShowNoiseMessage("固件版本过旧，请先升级固件：现在无法停扇，测到的可能包含风扇声。", NoiseMessageTone.Warning);
             }
             else
             {
@@ -3346,7 +5482,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            await RestoreNoiseDeviceAsync(restore, "环境底噪测量结束");
+            await EndNoiseTakeoverAsync();
             EndNoiseOperation();
         }
     }
@@ -3371,14 +5507,17 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!_isEnhanced)
+        if (!_isEnhanced || _deviceState is null)
         {
-            ShowNoiseMessage("当前固件不支持手动占空比（#MODE M / #DUTY），无法按阶梯采样。", NoiseMessageTone.Warning);
+            ShowNoiseMessage(
+                _serialClient.IsFirmwareRejected
+                    ? "固件版本过旧，请先升级固件后再校准。"
+                    : "设备尚未就绪（等待固件握手），无法按阶梯采样。",
+                NoiseMessageTone.Warning);
             return;
         }
 
         CancellationTokenSource cts = BeginNoiseOperation("准备停扇测底噪...");
-        RestoreMode? restore = CaptureRestoreMode();
         var points = new List<NoiseSamplePoint>();
         double ambientRms = 0;
         double ambientDbfs = 0;
@@ -3388,13 +5527,13 @@ public partial class MainWindow : Window
 
         try
         {
-            NoiseProgressText.Text = "切换到手动模式并停扇...";
-            bool modeOk = await _serialClient.SendCommandAsync("#MODE M", cts.Token);
-            bool stopOk = modeOk && await _serialClient.SendCommandAsync("#DUTY 0", cts.Token);
+            NoiseProgressText.Text = "接管风扇输出并停扇...";
+            bool calOk = await BeginNoiseTakeoverAsync(1, cts.Token);
+            bool stopOk = calOk && await _serialClient.SendCommandAsync("#DUTY 0", cts.Token);
             if (!stopOk)
             {
                 cts.Token.ThrowIfCancellationRequested();
-                ShowNoiseMessage("无法让风扇停转（#MODE M / #DUTY 0 下发失败），请检查连接后重试。", NoiseMessageTone.Error);
+                ShowNoiseMessage("无法让风扇停转（#CAL 1 / #DUTY 0 下发失败），请检查连接后重试。", NoiseMessageTone.Error);
                 return;
             }
 
@@ -3497,9 +5636,6 @@ public partial class MainWindow : Window
             }
 
             _noiseProfile = profile;
-            _lastSmartSentDuty = null;
-            _smartEngine.ResetRamp();
-
             bool saved = NoiseCalibrationStore.Save(profile);
             NoiseProgressBar.Value = 100;
             NoiseProgressText.Text = "校准完成";
@@ -3535,7 +5671,7 @@ public partial class MainWindow : Window
         finally
         {
             _noiseLiveProfile = null;
-            await RestoreNoiseDeviceAsync(restore, "噪音校准结束");
+            await EndNoiseTakeoverAsync();
             EndNoiseOperation();
         }
     }
@@ -3582,6 +5718,9 @@ public partial class MainWindow : Window
         NoiseProgressBar.Value = 0;
         NoiseProgressText.Text = startText;
         HideNoiseMessage();
+        // 校准期间无条件保持 #PING 心跳，不受温度有效性和暂停影响
+        _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
+        UpdateControlAvailability();
         return _noiseCts;
     }
 
@@ -3591,7 +5730,64 @@ public partial class MainWindow : Window
         SetNoiseBusyState(false);
         _noiseCts?.Dispose();
         _noiseCts = null;
+        _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
+        UpdateControlAvailability();
         UpdateNoiseUi();
+    }
+
+    /// <summary>
+    /// 校准接管开始：#CAL 2 测底噪、#CAL 1 校准。设备只把输出交给电脑，基础、智能开关、时间表接管都不动，
+    /// 所以这里只记下校准前是不是电脑直控（智能或时间表）以及当时的实际输出，结束后据此接回去。
+    /// </summary>
+    private async Task<bool> BeginNoiseTakeoverAsync(int calMode, CancellationToken ct)
+    {
+        CoolerDeviceState? state = _deviceState;
+        _noiseDirectBefore = state is { SmartOn: true } or { SchedOn: true };
+        _noiseOutputBefore = state?.Duty ?? 0;
+        bool ok = await SendControlCommandAsync("#CAL " + calMode.ToString(CultureInfo.InvariantCulture), ct);
+        _noiseTakeoverActive = ok;
+        AppendLog(
+            ok ? LogLevel.Info : LogLevel.Warning,
+            ok
+                ? $"噪音校准：已接管风扇输出（{(calMode == 2 ? "AMBIENT" : "CALIB")}），校准前输出 {_noiseOutputBefore}%"
+                : "噪音校准：#CAL 下发失败，设备输出未被接管");
+        return ok;
+    }
+
+    /// <summary>
+    /// 校准接管结束：发 #CAL 0，设备自己回到校准前的样子。校准前设备处于智能或时间表直控时，
+    /// 立刻补发一帧校准前实际输出的 #DUTY，并让引擎从它限速续算，不等下一个采样周期（E7）。
+    /// </summary>
+    private async Task EndNoiseTakeoverAsync()
+    {
+        if (!_noiseTakeoverActive)
+        {
+            return;
+        }
+
+        _noiseTakeoverActive = false;
+        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
+        {
+            AppendLog(LogLevel.Warning, "噪音校准结束：设备未连接，#CAL 0 未发出；设备离线后会自行退出校准");
+            return;
+        }
+
+        bool ok = await SendControlCommandAsync("#CAL 0");
+        AppendLog(ok ? LogLevel.Info : LogLevel.Warning, ok ? "噪音校准：已结束接管（#CAL 0）" : "噪音校准：#CAL 0 下发失败，设备离线后会自行退出校准");
+        if (!ok || !_noiseDirectBefore)
+        {
+            return;
+        }
+
+        int output = _noiseOutputBefore;
+        bool dutyOk = await _serialClient.SendCommandAsync("#DUTY " + output.ToString(CultureInfo.InvariantCulture));
+        if (dutyOk)
+        {
+            _lastSmartSentDuty = output;
+        }
+
+        // 引擎不复位：尖峰过滤和学习偏移都保留，第一拍按一个采样周期的升降速限额过渡
+        _smartEngine.ResumeFrom(output, SamplePeriodSeconds);
     }
 
     private void SetNoiseBusyState(bool busy)
@@ -3625,56 +5821,6 @@ public partial class MainWindow : Window
             Points = [.. points]
         };
         UpdateNoiseUi();
-    }
-
-    private async Task RestoreNoiseDeviceAsync(RestoreMode? restore, string reason)
-    {
-        if (restore is null)
-        {
-            return;
-        }
-
-        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
-        {
-            _pendingRestoreMode = restore;
-            _pendingRestoreReason = reason;
-            AppendLog(LogLevel.Info, $"{reason}：设备未连接，已记为待恢复");
-            return;
-        }
-
-        bool ok;
-        string description;
-        if (restore.IsManual)
-        {
-            bool modeOk = await _serialClient.SendCommandAsync("#MODE M");
-            ok = modeOk && await _serialClient.SendCommandAsync(
-                "#DUTY " + restore.Duty.ToString(CultureInfo.InvariantCulture));
-            description = $"恢复手动 {restore.Duty}%";
-            if (ok)
-            {
-                _lastDutyCycle = restore.Duty;
-                _lastRpm = FanCurve.DutyToRpm(restore.Duty);
-            }
-        }
-        else if (restore.SlotNumber >= 1)
-        {
-            ok = await _serialClient.SendCommandAsync(
-                "#MODE " + restore.SlotNumber.ToString(CultureInfo.InvariantCulture));
-            description = $"恢复槽位 {restore.SlotNumber}";
-        }
-        else
-        {
-            return;
-        }
-
-        _lastSmartSentDuty = null;
-        _smartModeArmed = false;
-        AppendLog(ok ? LogLevel.Info : LogLevel.Warning, $"{reason}：{description}{(ok ? string.Empty : " 失败")}");
-        if (!ok)
-        {
-            _pendingRestoreMode = restore;
-            _pendingRestoreReason = reason;
-        }
     }
 
     private void UpdateNoiseUi()
@@ -3760,8 +5906,47 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>拖动排序进行中：不把拖到一半（或已取消但还没恢复）的顺序写进 profiles.json。</summary>
+    private bool IsProfileDragActive => _gearDragActive || _slotDragActive;
+
+    /// <summary>拖拽期间的轻量保存全部推迟，等提交/取消后统一落盘。</summary>
+    private void SaveLibraryLight()
+    {
+        if (IsProfileDragActive)
+        {
+            _libraryPersistDeferred = true;
+            _librarySaveTimer.Stop();
+            return;
+        }
+
+        CurveLibraryStore.SaveLight(_library);
+    }
+
+    private void FlushDeferredLibrarySave()
+    {
+        if (!_libraryPersistDeferred)
+        {
+            return;
+        }
+
+        _libraryPersistDeferred = false;
+        if (IsProfileDragActive)
+        {
+            return;
+        }
+
+        CurveLibraryStore.SaveLight(_library);
+    }
+
     private void PersistLibrarySoon()
     {
+        if (IsProfileDragActive)
+        {
+            _libraryPersistDeferred = true;
+            _librarySaveTimer.Stop();
+            return;
+        }
+
         _librarySaveTimer.Stop();
         _librarySaveTimer.Start();
     }
@@ -3772,11 +5957,11 @@ public partial class MainWindow : Window
     {
         _scheduleUiLoading = true;
         RebuildScheduleTargets();
-        RebuildSmartBaseCombo();
         _scheduleUiLoading = false;
         UpdateScheduleUi();
     }
 
+    /// <summary>时间表行目标下拉的选项：槽位、挡位，外加目标已被删除的条目用的“（已删除）”占位项；内容没变时不重建。</summary>
     private void RebuildScheduleTargets()
     {
         var signatureBuilder = new StringBuilder();
@@ -3790,6 +5975,14 @@ public partial class MainWindow : Window
         foreach (GearProfile gear in _library.Gears)
         {
             signatureBuilder.Append(gear.No).Append('|').Append(gear.Name).Append('|').Append(gear.Rpm).Append(';');
+        }
+
+        foreach (ScheduleEntry entry in _library.Schedules)
+        {
+            if (entry.TargetMissing)
+            {
+                signatureBuilder.Append('!').Append(entry.TargetDisplayKey).Append(';');
+            }
         }
 
         string signature = signatureBuilder.ToString();
@@ -3817,26 +6010,16 @@ public partial class MainWindow : Window
                 ScheduleTarget.GearKey(gear.No),
                 $"挡位 {gear.No} · {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM）"));
         }
-    }
 
-    private void RebuildSmartBaseCombo()
-    {
-        if (SmartBaseCombo is null)
+        // 目标已被删除的条目：给一个“（已删除）”占位项，下拉框不会把同序号的新槽位/挡位当成它还在用的目标（E10）
+        var placeholderKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ScheduleEntry entry in _library.Schedules)
         {
-            return;
+            if (entry.TargetMissing && placeholderKeys.Add(entry.TargetDisplayKey))
+            {
+                ScheduleTargets.Add(new ScheduleTargetOption(entry.TargetDisplayKey, entry.TargetText));
+            }
         }
-
-        bool previous = _smartUiLoading;
-        _smartUiLoading = true;
-        var options = new List<ScheduleTargetOption> { new("AUTO", "跟随当前生效槽位") };
-        options.AddRange(ScheduleTargets);
-        SmartBaseCombo.ItemsSource = options;
-        SmartBaseCombo.SelectedValue = Smart.BaseGearNumber > 0
-            ? ScheduleTarget.GearKey(Smart.BaseGearNumber)
-            : Smart.BaseSlotNumber > 0
-                ? ScheduleTarget.SlotKey(Smart.BaseSlotNumber)
-                : "AUTO";
-        _smartUiLoading = previous;
     }
 
     private bool EnsureScheduleCapacity()
@@ -3859,7 +6042,7 @@ public partial class MainWindow : Window
 
         string target = ScheduleTargets.Count > 0 ? ScheduleTargets[0].Key : ScheduleTarget.SlotKey(1);
         _library.Schedules.Add(new ScheduleEntry { Target = target });
-        CurveLibraryStore.SaveLight(_library);
+        SaveLibraryLight();
         UpdateScheduleUi();
         _ = EvaluateScheduleAsync();
         AppendLog(LogLevel.Info, "已添加时间表时段（默认 08:00–18:00 工作日）");
@@ -3878,11 +6061,33 @@ public partial class MainWindow : Window
             return;
         }
 
-        CurveLibraryStore.SaveLight(_library);
+        SaveLibraryLight();
         UpdateScheduleUi();
         _ = EvaluateScheduleAsync();
     }
 
+    /// <summary>
+    /// 时间表行的“智能”开关（绑定已经把新值写进条目）：和模式行的 AUTO 段是同一个开关，
+    /// 这一条正被接管时与 AUTO 在接管中的行为一致——改该时段的智能并重发 #SCHED；其它时段只是把开关记进时间表。
+    /// </summary>
+    private async void ScheduleSmart_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_scheduleUiLoading || sender is not CheckBox { DataContext: ScheduleEntry entry, IsChecked: bool on })
+        {
+            return;
+        }
+
+        // 校准期间输出归校准管，不改智能开关：把开关拨回去
+        if (_noiseCalibrationRunning)
+        {
+            entry.SmartEnabled = !on;
+            return;
+        }
+
+        await SetScheduleEntrySmartAsync(entry, on, "软件操作");
+    }
+
+    /// <summary>用户在时间表行重新选目标：写入并清除“目标已删除”（E10）；选回同一个序号也算，这时那个序号已是别的槽位或挡位。</summary>
     private void ScheduleTarget_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_scheduleUiLoading ||
@@ -3892,13 +6097,15 @@ public partial class MainWindow : Window
         }
 
         if (!ScheduleTarget.TryParse(key, out _, out _) ||
-            string.Equals(entry.Target, key, StringComparison.Ordinal))
+            (!entry.TargetMissing && string.Equals(entry.Target, key, StringComparison.Ordinal)))
         {
             return;
         }
 
         entry.Target = key;
-        CurveLibraryStore.SaveLight(_library);
+        entry.TargetMissing = false;
+        SaveLibraryLight();
+        RebuildScheduleTargets();
         UpdateScheduleUi();
         _ = EvaluateScheduleAsync();
     }
@@ -3964,7 +6171,7 @@ public partial class MainWindow : Window
         }
 
         _library.Schedules.Add(entry.Clone());
-        CurveLibraryStore.SaveLight(_library);
+        SaveLibraryLight();
         UpdateScheduleUi();
         _ = EvaluateScheduleAsync();
     }
@@ -3982,21 +6189,23 @@ public partial class MainWindow : Window
             _pendingScheduleEntry = null;
         }
 
-        CurveLibraryStore.SaveLight(_library);
+        SaveLibraryLight();
         UpdateScheduleUi();
         _ = EvaluateScheduleAsync();
     }
 
-    /// <summary>一次时间表评估的结果；供“应用当前时段”在按钮旁给出反馈。</summary>
+    /// <summary>一次时间表评估的结果；供“重新下发当前时段”在按钮旁给出反馈。</summary>
     private enum ScheduleApplyResult
     {
         Applied,
         NoActivePeriod,
+        NotInTakeover,
         DeviceNotReady,
         Busy,
         Failed
     }
 
+    /// <summary>“重新下发当前时段”：只在接管中可用（按钮随之启用/禁用）；点的时候没有生效时段则提示。</summary>
     private async void ScheduleApplyNow_Click(object sender, RoutedEventArgs e)
     {
         ScheduleApplyResult result = await EvaluateScheduleAsync(force: true);
@@ -4004,35 +6213,25 @@ public partial class MainWindow : Window
         // 定时评估是静默的；手动点击必须说清楚做了什么、为什么没做
         if (result == ScheduleApplyResult.NoActivePeriod)
         {
-            AppendLog(LogLevel.Info, "手动应用当前时段：当前没有生效中的时段，无需下发");
+            ShowNotice("当前没有生效中的时段", ToastTone.Warning, NoPeriodNoticeKey, source: "时间表");
         }
 
         (string message, bool ok) = result switch
         {
             ScheduleApplyResult.Applied => ("已重新下发当前时段", true),
             ScheduleApplyResult.NoActivePeriod => ("当前没有生效中的时段", false),
-            ScheduleApplyResult.DeviceNotReady => ("设备未连接，已记为待应用", false),
+            ScheduleApplyResult.NotInTakeover => ("当前不在时间表接管中，没有可重新下发的时段", false),
+            ScheduleApplyResult.DeviceNotReady => ("设备未连接", false),
             ScheduleApplyResult.Busy => ("正在执行其他操作，稍后重试", false),
-            _ => ("应用失败，详见日志", false)
+            _ => ("下发失败，详见日志", false)
         };
         ShowHeaderFeedback(ScheduleHeaderFeedback, ScheduleHeaderFeedbackText, message, ok);
     }
 
-    private async Task TryApplyPendingScheduleAsync()
-    {
-        if (_pendingScheduleEntry is null || _scheduleApplying)
-        {
-            return;
-        }
-
-        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
-        {
-            return;
-        }
-
-        await EvaluateScheduleAsync(force: true);
-    }
-
+    /// <summary>
+    /// 定时评估（每 10 秒）：有该接管的时段就进入，连续时段直接切换；没有了就退出接管。
+    /// 设备未就绪时记为待应用，连上后由首帧 #STATE 的对账重新下发。
+    /// </summary>
     private async Task<ScheduleApplyResult> EvaluateScheduleAsync(bool force = false)
     {
         if (_scheduleApplying || _noiseCalibrationRunning)
@@ -4043,28 +6242,51 @@ public partial class MainWindow : Window
         _scheduleApplying = true;
         try
         {
+            // 槽位表正在等同步：目标的新序号要等设备换上新表才有意义，同步完成后由 SendSlotsAsync 重发
+            if (!force && _slotsSyncTimer.IsEnabled)
+            {
+                return ScheduleApplyResult.Busy;
+            }
+
             DateTime now = DateTime.Now;
-            ScheduleOccurrence? active = ScheduleService.GetActive(_library.Schedules, now);
+            ScheduleOccurrence? active = GetScheduleCandidate(now);
+
+            // 接管中的时段出了变故、又没有别的时段可接时的退出原因。被取消启用的和点 SCHED 退出一样记让出，
+            // 本窗口不再接管；被删除的条目不会再是候选；目标被删的等用户在那一行重新选目标（E10、E13）
+            string exitReason = "时间表时段结束";
+            if (_scheduleOccurrence is { } currentEntry)
+            {
+                if (!_library.Schedules.Contains(currentEntry.Entry))
+                {
+                    exitReason = "时间表时段被删除";
+                }
+                else if (!currentEntry.Entry.Enabled)
+                {
+                    exitReason = "时间表时段被取消启用";
+                    _scheduleYieldKeys.Add(ScheduleYieldKey(currentEntry));
+                }
+                else if (currentEntry.Entry.TargetMissing)
+                {
+                    exitReason = "时间表目标被删除";
+                }
+            }
 
             if (active is null)
             {
+                // 退出命令刚发出、设备的回显还没到的那几秒不算：那时设备上报的 sched 还是 1
+                bool deviceStillInSched = _serialClient.State == ConnectionState.Connected &&
+                                          _deviceState is { SchedOn: true } &&
+                                          !IsScheduleExitInFlight;
+                bool inTakeover = IsScheduleTakeoverActive || deviceStillInSched;
                 if (_pendingScheduleEntry is not null)
                 {
                     _pendingScheduleEntry = null;
-                    AppendLog(LogLevel.Info, "待应用的时间表时段已结束，待应用记录已清除");
+                    AppendLog(LogLevel.Info, "待应用的时间表时段已结束或已让出，待应用记录已清除");
                 }
 
-                if (_appliedScheduleKey is not null)
+                if (inTakeover)
                 {
-                    _appliedScheduleKey = null;
-                    AppendLog(LogLevel.Info, "时间表时段结束");
-                    if (!Smart.Enabled)
-                    {
-                        await RestoreModeAfterScheduleAsync();
-                    }
-
-                    _restoreMode = null;
-                    UpdateCurveRow();
+                    await ExitScheduleTakeoverAsync(exitReason, yieldPeriod: false);
                 }
 
                 UpdateScheduleUi();
@@ -4072,8 +6294,18 @@ public partial class MainWindow : Window
                 return ScheduleApplyResult.NoActivePeriod;
             }
 
-            if (!force && string.Equals(active.Key, _appliedScheduleKey, StringComparison.Ordinal))
+            // “重新下发当前时段”只在接管中可用：有生效时段但没在接管（例如已让出）时什么都不做
+            if (force && !IsScheduleTakeoverActive)
             {
+                return ScheduleApplyResult.NotInTakeover;
+            }
+
+            if (!force &&
+                _scheduleOccurrence is not null &&
+                string.Equals(_appliedScheduleKey, active.Key, StringComparison.Ordinal))
+            {
+                // 已经接管且同一时段：设备状态就是准的，清掉可能残留的“待应用”记录
+                _pendingScheduleEntry = null;
                 UpdateScheduleUi();
                 return ScheduleApplyResult.Applied;
             }
@@ -4093,7 +6325,7 @@ public partial class MainWindow : Window
                 return ScheduleApplyResult.DeviceNotReady;
             }
 
-            return await ApplyScheduleOccurrenceAsync(active)
+            return await EnterScheduleTakeoverAsync(active, force ? "软件操作" : "时间表")
                 ? ScheduleApplyResult.Applied
                 : ScheduleApplyResult.Failed;
         }
@@ -4108,184 +6340,15 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>下发一个时段的目标；返回是否已成功应用（失败原因已写入日志）。</summary>
-    private async Task<bool> ApplyScheduleOccurrenceAsync(ScheduleOccurrence occurrence)
-    {
-        ScheduleEntry entry = occurrence.Entry;
-        if (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number))
-        {
-            AppendLog(LogLevel.Warning, $"时间表目标无效：{entry.Target}");
-            return false;
-        }
-
-        if (_restoreMode is null)
-        {
-            _restoreMode = CaptureRestoreMode();
-        }
-
-        bool ok;
-        string applied;
-        if (kind == ScheduleTargetKind.Slot)
-        {
-            if (number < 1 || number > _library.Slots.Count)
-            {
-                AppendLog(LogLevel.Warning, $"时间表目标槽位 {number} 不存在，已跳过");
-                return false;
-            }
-
-            _smartBaseSlot = number;
-            ok = await _serialClient.SendCommandAsync("#MODE " + number.ToString(CultureInfo.InvariantCulture));
-            applied = $"切换到槽位 {number}（{_library.Slots[number - 1].Name}）";
-        }
-        else
-        {
-            GearProfile? gear = _library.Gears.FirstOrDefault(g => g.No == number);
-            if (gear is null)
-            {
-                AppendLog(LogLevel.Warning, $"时间表目标挡位 {number} 不存在，已跳过");
-                return false;
-            }
-
-            bool modeOk = await _serialClient.SendCommandAsync("#MODE M");
-            ok = modeOk && await _serialClient.SendCommandAsync(
-                "#DUTY " + gear.DutyPercent.ToString(CultureInfo.InvariantCulture));
-            applied = $"切换到挡位 {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM / #DUTY {gear.DutyPercent}）";
-        }
-
-        if (!ok)
-        {
-            _pendingScheduleEntry = entry;
-            AppendLog(LogLevel.Warning, $"时间表下发失败：{applied}，已记为待应用");
-            UpdateScheduleUi();
-            return false;
-        }
-
-        _appliedScheduleKey = occurrence.Key;
-        _pendingScheduleEntry = null;
-        _smartModeArmed = false;
-        _lastSmartSentDuty = null;
-
-        AppendLog(LogLevel.Info, $"时间表已应用 {entry.DaysText} {entry.WindowText}：{applied}");
-        UpdateCurveRow();
-        UpdateScheduleUi();
-
-        if (Smart.Enabled)
-        {
-            _smartEngine.ResetRamp();
-            await ApplySmartControlAsync(GetCurveTemperature(), CancellationToken.None);
-        }
-
-        return true;
-    }
-
-    private RestoreMode? CaptureRestoreMode()
-    {
-        if (_deviceState is not null)
-        {
-            return new RestoreMode(_deviceState.IsManual, _deviceState.SlotNumber, _deviceState.Duty);
-        }
-
-        int slot = ResolveSmartBaseSlotNumber();
-        return slot >= 1 ? new RestoreMode(false, slot, _lastDutyCycle ?? 0) : null;
-    }
-
-    private async Task RestoreModeAfterScheduleAsync()
-    {
-        if (_restoreMode is null)
-        {
-            return;
-        }
-
-        RestoreMode restore = _restoreMode;
-        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
-        {
-            _pendingRestoreMode = restore;
-            _pendingRestoreReason = "时间表结束";
-            AppendLog(LogLevel.Info, "时间表结束：设备未连接，已记为待恢复");
-            return;
-        }
-
-        if (restore.IsManual)
-        {
-            bool modeOk = await _serialClient.SendCommandAsync("#MODE M");
-            bool dutyOk = modeOk && await _serialClient.SendCommandAsync(
-                "#DUTY " + restore.Duty.ToString(CultureInfo.InvariantCulture));
-            AppendLog(
-                dutyOk ? LogLevel.Info : LogLevel.Warning,
-                dutyOk ? $"时间表结束：已恢复手动 {restore.Duty}%" : "时间表结束：恢复手动模式失败");
-            if (!dutyOk)
-            {
-                _pendingRestoreMode = restore;
-                _pendingRestoreReason = "时间表结束";
-            }
-
-            return;
-        }
-
-        if (restore.SlotNumber >= 1)
-        {
-            bool ok = await _serialClient.SendCommandAsync("#MODE " + restore.SlotNumber.ToString(CultureInfo.InvariantCulture));
-            AppendLog(
-                ok ? LogLevel.Info : LogLevel.Warning,
-                ok ? $"时间表结束：已恢复槽位 {restore.SlotNumber}" : "时间表结束：恢复槽位失败");
-            if (!ok)
-            {
-                _pendingRestoreMode = restore;
-                _pendingRestoreReason = "时间表结束";
-            }
-        }
-    }
-
-    private async Task TryApplyPendingRestoreAsync()
-    {
-        if (_pendingRestoreMode is not { } restore ||
-            _serialClient.State != ConnectionState.Connected ||
-            !_isEnhanced)
-        {
-            return;
-        }
-
-        _pendingRestoreMode = null;
-        bool ok;
-        if (restore.IsManual)
-        {
-            bool modeOk = await _serialClient.SendCommandAsync("#MODE M");
-            ok = modeOk && await _serialClient.SendCommandAsync(
-                "#DUTY " + restore.Duty.ToString(CultureInfo.InvariantCulture));
-            if (ok)
-            {
-                _lastDutyCycle = restore.Duty;
-                _lastRpm = FanCurve.DutyToRpm(restore.Duty);
-            }
-        }
-        else if (restore.SlotNumber >= 1)
-        {
-            ok = await _serialClient.SendCommandAsync(
-                "#MODE " + restore.SlotNumber.ToString(CultureInfo.InvariantCulture));
-        }
-        else
-        {
-            return;
-        }
-
-        _lastSmartSentDuty = null;
-        _smartModeArmed = false;
-        if (!ok)
-        {
-            _pendingRestoreMode = restore;
-        }
-
-        AppendLog(
-            ok ? LogLevel.Info : LogLevel.Warning,
-            $"{_pendingRestoreReason}：{(ok ? "已补恢复" : "补恢复失败，保留待恢复")}");
-    }
-
     private void UpdateScheduleUi()
     {
         if (ScheduleNextText is null)
         {
             return;
         }
+
+        // “重新下发当前时段”只在时间表接管中可用（E16）
+        ScheduleApplyNowButton.IsEnabled = IsScheduleTakeoverActive;
 
         DateTime now = DateTime.Now;
         ScheduleOccurrence? active = ScheduleService.GetActive(_library.Schedules, now);
@@ -4298,18 +6361,24 @@ public partial class MainWindow : Window
 
         foreach (ScheduleEntry entry in _library.Schedules)
         {
-            if (_pendingScheduleEntry is not null && ReferenceEquals(entry, _pendingScheduleEntry))
+            if (entry.TargetMissing)
+            {
+                entry.StatusText = "目标已删除";
+            }
+            else if (_scheduleOccurrence is not null && ReferenceEquals(entry, _scheduleOccurrence.Entry))
+            {
+                // 设备正在接管这一条时，行状态以“接管中”为准，任何重发失败都不改写成“待应用”
+                entry.StatusText = "接管中";
+            }
+            else if (_pendingScheduleEntry is not null && ReferenceEquals(entry, _pendingScheduleEntry))
             {
                 entry.StatusText = "待应用（未连接）";
             }
-            else if (active is not null && ReferenceEquals(entry, active.Entry) &&
-                     string.Equals(active.Key, _appliedScheduleKey, StringComparison.Ordinal))
-            {
-                entry.StatusText = "生效中";
-            }
             else if (active is not null && ReferenceEquals(entry, active.Entry))
             {
-                entry.StatusText = "应生效（待下发）";
+                entry.StatusText = _scheduleYieldKeys.Contains(ScheduleYieldKey(entry, active.Start))
+                    ? "已让出"
+                    : "应生效（待下发）";
             }
             else
             {
@@ -4318,27 +6387,29 @@ public partial class MainWindow : Window
         }
 
         ScheduleActiveText.Text = active is null
-            ? "当前时段：无（保持现有模式）"
+            ? "当前时段：无（保持现有基础）"
             : $"当前时段：{active.Entry.DaysText} · {active.Entry.WindowText} · {ScheduleTarget.Describe(active.Entry.Target, _library)} · {ScheduleService.FormatRemaining(active.End, now)}";
 
         ScheduleNextText.Text = next is null
             ? "下一条生效：没有启用的时段"
             : $"下一条生效：{ScheduleService.FormatRelative(next.Start, now)} · {next.Entry.DaysText} · {ScheduleTarget.Describe(next.Entry.Target, _library)}";
 
-        if (_pendingScheduleEntry is not null)
+        if (_pendingScheduleEntry is not null && _scheduleOccurrence is null)
         {
             SchedulePendingText.Visibility = Visibility.Visible;
             SchedulePendingText.Text =
-                $"待应用：{_pendingScheduleEntry.WindowText} → {ScheduleTarget.Describe(_pendingScheduleEntry.Target, _library)}（设备就绪后自动补发）";
+                $"待接管：{_pendingScheduleEntry.WindowText} → {ScheduleTarget.Describe(_pendingScheduleEntry.Target, _library)}（设备就绪后自动接管）";
         }
         else
         {
             SchedulePendingText.Visibility = Visibility.Collapsed;
         }
 
-        ScheduleDeviceText.Text = _serialClient.State == ConnectionState.Connected
-            ? (_isEnhanced ? "设备已就绪：到点下发 #MODE / #DUTY" : "设备已连接，但固件仅支持温度回传")
-            : "设备未连接：到点只记录待应用，重连后补发";
+        ScheduleDeviceText.Text = _serialClient.State != ConnectionState.Connected
+            ? "设备未连接：到点只记录待接管，连上后补发"
+            : !_isEnhanced
+                ? (_serialClient.IsFirmwareRejected ? "固件版本过旧：时间表无法下发" : "设备已连接：等待固件握手")
+                : "设备已就绪：到点由时间表接管";
 
         UpdateSyncBadge();
     }
@@ -4416,11 +6487,30 @@ public partial class MainWindow : Window
 
         if (!_isEnhanced || _deviceState is null)
         {
-            return (_lastRpm, _lastRpm.HasValue ? "仅温度" : "等待状态");
+            return (_actualRpm, _actualRpm.HasValue
+                ? (_serialClient.IsFirmwareRejected ? "固件过旧" : "等待状态")
+                : "等待状态");
         }
 
-        int duty = _lastDutyCycle ?? _deviceState.Duty;
-        int rpm = _lastRpm ?? FanCurve.DutyToRpm(duty);
+        int duty = _actualDutyCycle ?? _deviceState.Duty;
+        int rpm = _actualRpm ?? FanSpec.EstimateRpm(duty);
+
+        // 谁在决定输出看设备的附加状态：校准 > 时间表 > 智能，最后才看基础是不是手动
+        if (_deviceState.Calibration != 0)
+        {
+            return (rpm, "校准中");
+        }
+
+        if (_deviceState.SchedOn)
+        {
+            return (rpm, "时间表接管");
+        }
+
+        if (_deviceState.SmartOn)
+        {
+            return (rpm, "智能调节");
+        }
+
         if (_deviceState.IsManual)
         {
             return (rpm, "手动");
@@ -4565,6 +6655,10 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// 槽位表同步后补发删除或排序槽位算出的模式。设备正由智能、时间表接管或校准控制输出时不发（E8）：
+    /// #MODE 会结束接管；固件换槽位表时已经按槽位名保持基础，基础槽位被删则自己改成手动。
+    /// </summary>
     private async Task<bool> ApplyPendingModeAfterSlotsAsync()
     {
         if (_pendingModeAfterSlotsSync is not int mode)
@@ -4572,8 +6666,15 @@ public partial class MainWindow : Window
             return true;
         }
 
+        if (_deviceState is { SmartOn: true } or { SchedOn: true } or { Calibration: > 0 })
+        {
+            _pendingModeAfterSlotsSync = null;
+            AppendLog(LogLevel.Info, $"槽位表已同步；设备正由智能、时间表或校准控制输出，不补发 #MODE {mode}");
+            return true;
+        }
+
         int target = Math.Clamp(mode, 1, Math.Max(1, CurveSlots.Count));
-        bool ok = await _serialClient.SendCommandAsync(
+        bool ok = await SendControlCommandAsync(
             "#MODE " + target.ToString(CultureInfo.InvariantCulture));
         if (ok)
         {
@@ -4599,7 +6700,7 @@ public partial class MainWindow : Window
         }
 
         string command = BuildSlotsCommand();
-        bool ok = await _serialClient.SendCommandAsync(command);
+        bool ok = await SendControlCommandAsync(command);
         AppendLog(
             ok ? LogLevel.Info : LogLevel.Warning,
             ok ? $"已同步槽位表到设备（{reason}）" : $"槽位表同步失败（{reason}）");
@@ -4607,10 +6708,31 @@ public partial class MainWindow : Window
         UpdateCurveSyncHint();
         if (ok)
         {
+            await ResendScheduleAfterSlotsSyncAsync();
             await ApplyPendingModeAfterSlotsAsync();
         }
 
         return ok;
+    }
+
+    /// <summary>
+    /// 槽位表刚同步到设备：时间表接管中且目标是槽位时重发 #SCHED 新序号 智能开关（E8）。
+    /// 目标的新序号在整理时间表目标时已经写进条目；这一发以设备换好的新表为准。
+    /// </summary>
+    private async Task ResendScheduleAfterSlotsSyncAsync()
+    {
+        if (!IsScheduleTakeoverActive || _scheduleOccurrence is not { Entry: { TargetMissing: false } } current)
+        {
+            return;
+        }
+
+        if (!ScheduleTarget.TryParse(current.Entry.Target, out ScheduleTargetKind kind, out _) ||
+            kind != ScheduleTargetKind.Slot)
+        {
+            return;
+        }
+
+        await EnterScheduleTakeoverAsync(current, "槽位表已更新");
     }
 
     private void SyncToDeviceButton_Click(object sender, RoutedEventArgs e)
@@ -4667,7 +6789,6 @@ public partial class MainWindow : Window
         RebuildModeButtons();
         RebuildCurveSlots();
         RebuildScheduleTargets();
-        RebuildSmartBaseCombo();
         UpdateScheduleUi();
         if (_selectedSlotRow?.Profile is CurveProfile selectedImport)
         {
@@ -4713,10 +6834,31 @@ public partial class MainWindow : Window
             return;
         }
 
-        int duty = (int)Math.Round(DutySlider.Value);
-        await _serialClient.SendCommandAsync("#DUTY " + duty.ToString(CultureInfo.InvariantCulture));
-        // 用户手动拨动滑杆后，让智能调节在下一拍重新接管
-        _lastSmartSentDuty = null;
+        // 统一入口：智能关着发 #DUTY（基础立即生效），智能开着发 #BASE 0（只改基准，输出仍由智能决定，E17）
+        await SetManualDutyAsync((int)Math.Round(BaseDutySlider.Value), "软件操作");
+        UpdateSpeedBars();
+    }
+
+    private void BaseDutyThumb_DragStarted(object sender, DragStartedEventArgs e)
+    {
+        // 拖动开始：清掉还没发的键盘改值，智能开着时这期间设备保持当前风速
+        _dutyDebounceTimer.Stop();
+        BeginBaseDutyDrag();
+    }
+
+    private async void BaseDutyThumb_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        int duty = (int)Math.Round(BaseDutySlider.Value);
+        _dutyDebounceTimer.Stop();
+        if (!_noiseCalibrationRunning)
+        {
+            await SetManualDutyAsync(duty, "软件操作");
+            _dutyLocalEditUntil = DateTime.Now.AddMilliseconds(700);
+        }
+
+        // 清掉暂停标志；智能开着就换续算起点并按新基准算一拍
+        await EndBaseDutyDragAsync(duty);
+        UpdateSpeedBars();
     }
 
     private async Task SendOffDutyAsync()
@@ -4730,20 +6872,34 @@ public partial class MainWindow : Window
         await _serialClient.SendCommandAsync("#OFFDUTY " + duty.ToString(CultureInfo.InvariantCulture));
     }
 
-    private void DutySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    private void BaseDutySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (_isInitializing || _syncingFromState)
         {
             return;
         }
 
-        int duty = (int)Math.Round(e.NewValue);
-        DutyValueText.Text = $"{duty}%";
-        SetRpmDisplays(duty, FanCurve.DutyToRpm(duty));
-        _lastRpm = FanSpec.EstimateRpm(duty);
+        // 预设读数跟着滑杆走，别等下一帧设备状态
+        int presetDuty = (int)Math.Round(e.NewValue);
+        if (PresetDutyText is not null)
+        {
+            PresetDutyText.Text = $"预设 {presetDuty}%";
+        }
+
+        if (PresetRpmText is not null)
+        {
+            PresetRpmText.Text = string.Create(CultureInfo.InvariantCulture, $"{FanSpec.EstimateRpm(presetDuty):N0} RPM");
+        }
+
+        // 智能开着时拖动期间不发，松手后发一次 #BASE 0 v 再恢复计算；智能关着沿用实时下发和防抖
+        if (_baseDutyDragging && _deviceState is { SmartOn: true })
+        {
+            return;
+        }
+
         if (!_isEnhanced ||
             _serialClient.State != ConnectionState.Connected ||
-            _deviceState?.IsManual != true)
+            _deviceState is not { IsManual: true })
         {
             return;
         }
@@ -4866,31 +7022,23 @@ public partial class MainWindow : Window
 
     private void RefreshTray()
     {
-        string? modeName = null;
-        if (_deviceState is not null)
-        {
-            if (_deviceState.IsManual)
-            {
-                modeName = "手动";
-            }
-            else if (_deviceState.SlotNumber >= 1 && _deviceState.SlotNumber <= _library.Slots.Count)
-            {
-                modeName = _library.Slots[_deviceState.SlotNumber - 1].Name;
-            }
-        }
+        // 顶部状态条和托盘悬停共用同一个“基础 + 附加”拼法：状态条用完整写法，托盘用 OLED 式紧凑写法
+        string? modeName = _deviceState is { } state ? DescribeControlState(state, compact: true) : null;
 
         _trayService.UpdateState(
             _lastCpuTemp,
             _lastGpuTemp,
-            _lastDutyCycle,
-            _lastRpm,
+            _actualDutyCycle,
+            _actualRpm,
             _serialClient.State,
             _serialClient.ActivePortName,
             modeName,
             _isPaused,
             _settings.ShowTempInTray);
 
-        TopModeText.Text = modeName is null ? "模式 --" : $"模式 {modeName}";
+        TopModeText.Text = _deviceState is { } current
+            ? $"模式 {DescribeControlState(current, compact: false)}"
+            : "模式 --";
     }
 
     private async Task RefreshPortsAsync(bool selectPreferred)
@@ -4989,12 +7137,12 @@ public partial class MainWindow : Window
     private void TogglePause()
     {
         _isPaused = !_isPaused;
-        _serialClient.SetHeartbeatEnabled(
-            !_isPaused &&
-            _lastSampleHadData &&
-            _serialClient.State == ConnectionState.Connected);
+        ClearSmartOverride();
+        _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
         AppendLog(LogLevel.Info, _isPaused ? "已暂停向散热器推送温度（仅保留本地监测）" : "已恢复向散热器推送温度");
         RefreshTray();
+        UpdateModeButtonsFromState();
+        UpdateSmartUi();
     }
 
     private void SignalIntervalChanged()
@@ -5026,14 +7174,26 @@ public partial class MainWindow : Window
 
     public void ShowAndActivate()
     {
-        if (!IsVisible)
+        bool wasHidden = !IsVisible;
+        if (wasHidden)
         {
             Show();
         }
+
         if (WindowState == WindowState.Minimized)
         {
-            WindowState = WindowState.Normal;
+            WindowState = _lastNonMinimizedState == WindowState.Maximized
+                ? WindowState.Maximized
+                : WindowState.Normal;
         }
+        else if (wasHidden &&
+                 WindowState == WindowState.Normal &&
+                 _lastNonMinimizedState == WindowState.Maximized)
+        {
+            // 个别情况下 Hide 会把状态退回 Normal；收托盘前是最大化就恢复最大化
+            WindowState = WindowState.Maximized;
+        }
+
         Activate();
         Topmost = true;
         Topmost = false;
@@ -5054,6 +7214,17 @@ public partial class MainWindow : Window
         }
         _isExiting = true;
 
+        // 拖动到一半时退出：先把顺序恢复成提交前的样子，退出时的 Save 才不会写进半截顺序
+        if (_dragGear is not null)
+        {
+            EndGearDrag(false);
+        }
+
+        if (_dragSlotRow is not null)
+        {
+            EndSlotDrag(false);
+        }
+
         _scheduleTimer.Stop();
         _slotsSyncTimer.Stop();
         _librarySaveTimer.Stop();
@@ -5070,6 +7241,15 @@ public partial class MainWindow : Window
         _appCts.Dispose();
         _intervalSignalCts.Dispose();
         Application.Current.Shutdown(0);
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        if (PresentationSource.FromVisual(this) is HwndSource source)
+        {
+            source.AddHook(WndProcMaximizeWorkArea);
+        }
     }
 
     protected override void OnClosing(CancelEventArgs e)
@@ -5107,23 +7287,39 @@ public partial class MainWindow : Window
     private void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
         Rect workArea = SystemParameters.WorkArea;
-        // 壳层可缩放，但最大不超过当前工作区；最小尺寸由 XAML 的 MinWidth/MinHeight 保证
-        MaxHeight = Math.Max(MinHeight, workArea.Height - 4);
-        MaxWidth = Math.Max(MinWidth, workArea.Width - 4);
+        // 壳层可缩放，但普通状态最大不超过当前工作区；最小尺寸由 XAML 的 MinWidth/MinHeight 保证。
+        // 最大化时这两项会被临时放开，见 UpdateWindowStateUi。
+        _normalMaxHeight = Math.Max(MinHeight, workArea.Height - 4);
+        _normalMaxWidth = Math.Max(MinWidth, workArea.Width - 4);
+        MaxHeight = _normalMaxHeight;
+        MaxWidth = _normalMaxWidth;
         Top = workArea.Top + Math.Max(0, (workArea.Height - ActualHeight) / 2);
         Left = workArea.Left + Math.Max(0, (workArea.Width - ActualWidth) / 2);
         ClampToWorkArea();
         SizeChanged += (_, _) => ClampToWorkArea();
+        UpdateWindowStateUi();
+
+        // 基准风速条的拖动起止只能从模板里的 Thumb 拿到：拖动中暂停智能，松手后恢复
+        BaseDutySlider.ApplyTemplate();
+        if (BaseDutySlider.Template?.FindName("ThumbElement", BaseDutySlider) is Thumb thumb)
+        {
+            thumb.DragStarted += BaseDutyThumb_DragStarted;
+            thumb.DragCompleted += BaseDutyThumb_DragCompleted;
+        }
     }
 
     private void ClampToWorkArea()
     {
-        if (!IsLoaded)
+        // 最大化时窗口本来就铺满工作区，不能再把 Top/Left 拉回，否则会破坏最大化布局；
+        // 最大化/还原的过渡期间布局还在落定，同样不做钳制
+        if (!IsLoaded || WindowState != WindowState.Normal || _isStateTransitioning)
         {
             return;
         }
 
-        Rect workArea = SystemParameters.WorkArea;
+        // 按窗口当前所在屏幕的工作区钳制，不用主屏的 SystemParameters.WorkArea，
+        // 否则窗口在副屏上会被主屏的边界拉回去
+        Rect workArea = GetCurrentMonitorWorkArea();
         double maxTop = workArea.Bottom - ActualHeight;
         if (Top > maxTop)
         {
@@ -5145,6 +7341,36 @@ public partial class MainWindow : Window
         {
             Left = workArea.Left;
         }
+    }
+
+    /// <summary>取窗口当前所在屏幕的工作区；取不到时退回主屏工作区。</summary>
+    private Rect GetCurrentMonitorWorkArea()
+    {
+        if (!IsLoaded)
+        {
+            return SystemParameters.WorkArea;
+        }
+
+        var screen = System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle);
+        if (screen is null)
+        {
+            return SystemParameters.WorkArea;
+        }
+
+        // 进程按 WPF 默认运行在 System DPI Aware，Screen.WorkingArea 返回的是物理像素，
+        // 除以窗口的 DPI 比例才得到 WPF 的 DIP 坐标；DPI 未启用的进程里比例是 1，结果同样正确
+        var dpi = VisualTreeHelper.GetDpi(this);
+        System.Drawing.Rectangle ra = screen.WorkingArea;
+        return new Rect(ra.X / dpi.DpiScaleX, ra.Y / dpi.DpiScaleY, ra.Width / dpi.DpiScaleX, ra.Height / dpi.DpiScaleY);
+    }
+
+    /// <summary>最大化后的窗口是否盖住了当前屏幕的工作区（被旧的限制值裁出一条缝时返回 false）。</summary>
+    private bool CoversMonitorWorkArea()
+    {
+        Rect workArea = GetCurrentMonitorWorkArea();
+        const double tolerance = 1.0;   // 容忍坐标取整带来的舍入误差
+        return ActualWidth >= workArea.Width - tolerance
+            && ActualHeight >= workArea.Height - tolerance;
     }
 
     /// <summary>
@@ -5228,13 +7454,173 @@ public partial class MainWindow : Window
     {
         _settings.IsDarkTheme = !_settings.IsDarkTheme;
         App.ApplyTheme(_settings.IsDarkTheme);
-        ThemeIconText.Text = _settings.IsDarkTheme ? "☀" : "🌙";
+        UpdateThemeIcon();
+        // 模式行接管中的橘色系是按主题取的画刷，换主题后要重新套一次
+        ApplyModeRowPalette();
         SettingsStore.Save(_settings);
+    }
+
+    /// <summary>主题切换按钮显示「切换到另一边」的图标：深色时是太阳，浅色时是月亮。</summary>
+    private void UpdateThemeIcon()
+    {
+        Visibility sunVisibility = _settings.IsDarkTheme ? Visibility.Visible : Visibility.Collapsed;
+        ThemeSunIcon.Visibility = sunVisibility;
+        ThemeMoonIcon.Visibility = _settings.IsDarkTheme ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void MinimizeButton_Click(object sender, RoutedEventArgs e)
     {
         WindowState = WindowState.Minimized;
+    }
+
+    private void MaximizeRestoreButton_Click(object sender, RoutedEventArgs e)
+    {
+        // WPF 会按 MaxWidth/MaxHeight 裁剪最大化尺寸，先放开再切状态，最大化才能铺满工作区
+        MaxWidth = double.PositiveInfinity;
+        MaxHeight = double.PositiveInfinity;
+        WindowState = WindowState == WindowState.Maximized
+            ? WindowState.Normal
+            : WindowState.Maximized;
+    }
+
+    /// <summary>
+    /// 最大化/还原时同步标题栏图标、根元素描边和窗口尺寸限制。
+    /// 最大化时去掉 1 像素描边并用负边距抵消 WindowChrome 的调整边框（厚度取实际配置值），让内容贴住工作区四边。
+    /// </summary>
+    private void UpdateWindowStateUi()
+    {
+        bool maximized = WindowState == WindowState.Maximized;
+        WindowState previousState = _lastNonMinimizedState;
+
+        RootWindowBorder.BorderThickness = maximized ? new Thickness(0) : new Thickness(1);
+        // 最大化时窗口比可见工作区多出一圈调整边框，用负边距抵消；厚度取 WindowChrome 的实际值，不写死
+        Thickness resizeBorder = WindowChrome.GetWindowChrome(this)?.ResizeBorderThickness ?? new Thickness();
+        RootWindowBorder.Margin = maximized
+            ? new Thickness(-resizeBorder.Left, -resizeBorder.Top, -resizeBorder.Right, -resizeBorder.Bottom)
+            : new Thickness(0);
+        // 普通状态才套普通状态的限值；最大化和最小化都放开。最小化时如果收回限值，
+        // 之后从最小化直接恢复成最大化（托盘、任务栏）就带着限值，会被裁小
+        bool limitNormal = WindowState == WindowState.Normal;
+        MaxWidth = limitNormal ? _normalMaxWidth : double.PositiveInfinity;
+        MaxHeight = limitNormal ? _normalMaxHeight : double.PositiveInfinity;
+
+        if (maximized && previousState != WindowState.Maximized)
+        {
+            // 刚进入最大化时 ActualWidth/ActualHeight 还可能是还原状态的旧值，同步判断不可靠，
+            // 排到 Loaded 再确认：双击标题栏走系统的最大化路径时 MaxWidth/MaxHeight 还停留在
+            // 普通状态的限值，WPF 会按它把最大化窗口裁小、留出一条缝。没盖住工作区就放开限值，
+            // 走一次“还原再最大化”，让 WPF 重新取一次不受限的最大化尺寸。
+            if (!_maximizeReapplyPending)
+            {
+                _maximizeReapplyPending = true;
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                {
+                    if (WindowState == WindowState.Maximized && !CoversMonitorWorkArea())
+                    {
+                        // 必须先还原再放开限值：Normal 赋值会同步触发 StateChanged → UpdateWindowStateUi，
+                        // 把 MaxWidth/MaxHeight 无条件设回普通限值，放开若放在还原之前就会被收回，
+                        // 再最大化仍被裁剪。嵌套调用时 _maximizeReapplyPending 还是 true，不会再排新回调。
+                        WindowState = WindowState.Normal;
+                        MaxWidth = double.PositiveInfinity;
+                        MaxHeight = double.PositiveInfinity;
+                        WindowState = WindowState.Maximized;
+                    }
+                    _maximizeReapplyPending = false;
+                }));
+            }
+        }
+
+        if (previousState != WindowState &&
+            (previousState == WindowState.Maximized || maximized))
+        {
+            // 进入/退出最大化的过渡期间布局还在落定，挂起工作区钳制，
+            // 避免还原过程中的中间位置被当成普通窗口拉回屏幕内
+            _isStateTransitioning = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background,
+                new Action(() => _isStateTransitioning = false));
+        }
+
+        if (MaximizeIcon is not null && RestoreIcon is not null && MaximizeRestoreButton is not null)
+        {
+            MaximizeIcon.Visibility = maximized ? Visibility.Collapsed : Visibility.Visible;
+            RestoreIcon.Visibility = maximized ? Visibility.Visible : Visibility.Collapsed;
+            MaximizeRestoreButton.ToolTip = maximized ? "还原" : "最大化";
+        }
+
+        if (WindowState != WindowState.Minimized)
+        {
+            _lastNonMinimizedState = WindowState;
+        }
+    }
+
+    /// <summary>
+    /// 自绘标题栏（WindowChrome）的窗口最大化时，系统默认按整个显示器的大小来铺，会盖住任务栏。
+    /// 这里把最大化的位置和尺寸改成“工作区外面多一圈调整边框”：边框落在屏幕外，内容再由负边距对齐到工作区四边。
+    /// 只改最大化的位置和尺寸；WPF 按 MinWidth/MaxWidth 算出的拖动范围不动，限值裁剪由补应用回调照常处理。
+    /// </summary>
+    private IntPtr WndProcMaximizeWorkArea(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        const int WM_GETMINMAXINFO = 0x0024;
+        const int MONITOR_DEFAULTTONEAREST = 0x00000002;
+        if (msg != WM_GETMINMAXINFO)
+        {
+            return IntPtr.Zero;
+        }
+
+        var monitorInfo = new NativeMonitorInfo { cbSize = Marshal.SizeOf<NativeMonitorInfo>() };
+        if (GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ref monitorInfo))
+        {
+            NativeMinMaxInfo mmi = Marshal.PtrToStructure<NativeMinMaxInfo>(lParam);
+            DpiScale dpi = VisualTreeHelper.GetDpi(this);
+            Thickness border = WindowChrome.GetWindowChrome(this)?.ResizeBorderThickness ?? new Thickness();
+            int borderX = (int)Math.Round(border.Left * dpi.DpiScaleX);
+            int borderY = (int)Math.Round(border.Top * dpi.DpiScaleY);
+            mmi.ptMaxPosition.X = monitorInfo.rcWork.Left - monitorInfo.rcMonitor.Left - borderX;
+            mmi.ptMaxPosition.Y = monitorInfo.rcWork.Top - monitorInfo.rcMonitor.Top - borderY;
+            mmi.ptMaxSize.X = monitorInfo.rcWork.Right - monitorInfo.rcWork.Left + 2 * borderX;
+            mmi.ptMaxSize.Y = monitorInfo.rcWork.Bottom - monitorInfo.rcWork.Top + 2 * borderY;
+            Marshal.StructureToPtr(mmi, lParam, false);
+        }
+
+        // handled 保持 false：WPF 自己对 MinWidth/MaxWidth 的处理照常进行
+        return IntPtr.Zero;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, int flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref NativeMonitorInfo monitorInfo);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X, Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMonitorInfo
+    {
+        public int cbSize;
+        public NativeRect rcMonitor;
+        public NativeRect rcWork;
+        public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMinMaxInfo
+    {
+        public NativePoint ptReserved;
+        public NativePoint ptMaxSize;
+        public NativePoint ptMaxPosition;
+        public NativePoint ptMinTrackSize;
+        public NativePoint ptMaxTrackSize;
     }
 
     private void CloseToTrayButton_Click(object sender, RoutedEventArgs e)
@@ -5362,8 +7748,11 @@ public partial class MainWindow : Window
         _settings.MinimizeToTrayOnClose = MinimizeToTrayOnCloseCheckBox.IsChecked == true;
         _settings.StartMinimized = StartMinimizedCheckBox.IsChecked == true;
         _settings.ShowTempInTray = TrayTempIconCheckBox.IsChecked == true;
+        _settings.SmartSpeedAnimation = SmartSpeedAnimationCheckBox.IsChecked == true;
 
         _serialClient.SetAutoReconnect(_settings.AutoReconnect);
+        UpdateSmartSpeedAnimationState();
+        UpdateSpeedBars();
         UpdateCloseButtonTooltip();
 
         // 开机启动子页的静默开关与设置页开关保持同一状态

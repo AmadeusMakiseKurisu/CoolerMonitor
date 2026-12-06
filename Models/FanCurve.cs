@@ -379,7 +379,8 @@ public sealed class CurveProfile : INotifyPropertyChanged
 }
 
 /// <summary>
-/// 手动挡位：选择挡位 = 手动模式 + #DUTY（RPM 换算成占空比）。
+/// 手动挡位：预设的手动基础风速。选挡位 = 发 #BASE 序号 风速，设备记成“带序号的手动基础”；
+/// RPM 只是换算出来的辅助值。
 /// </summary>
 public sealed class GearProfile : INotifyPropertyChanged
 {
@@ -410,6 +411,7 @@ public sealed class GearProfile : INotifyPropertyChanged
 
             _no = value;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(DutyText));
         }
     }
 
@@ -456,8 +458,9 @@ public sealed class GearProfile : INotifyPropertyChanged
         set => DutyPercent = FanCurve.RpmToDuty(value);
     }
 
+    /// <summary>挡位表“下发”一列：点“应用”时发给设备的命令（基础设为该挡位，智能开关不变）。</summary>
     [JsonIgnore]
-    public string DutyText => string.Create(CultureInfo.InvariantCulture, $"#DUTY {DutyPercent}");
+    public string DutyText => string.Create(CultureInfo.InvariantCulture, $"#BASE {No} {DutyPercent}");
 
     [JsonIgnore]
     public string RpmText => string.Create(CultureInfo.InvariantCulture, $"{Rpm:N0} RPM");
@@ -505,7 +508,7 @@ public sealed class CurveLibrary
     /// <summary>智能调节设置（PC 端计算，v2 新增）。</summary>
     public SmartControlSettings Smart { get; set; } = new();
 
-    /// <summary>时间表条目（v2 新增）；到点由 PC 下发 #MODE / #DUTY。</summary>
+    /// <summary>时间表条目（v2 新增）；到点由 PC 下发 #SCHED 接管。</summary>
     public ObservableCollection<ScheduleEntry> Schedules { get; set; } = [];
 
     public CurveProfile? GetProfile(string? id)
@@ -671,21 +674,10 @@ public sealed class CurveLibrary
 
         ReplaceAll(Gears, normalizedGears);
 
-        // 智能基准指向已删除的槽位/挡位时回退到“跟随当前生效槽位”
-        if (Smart.BaseSlotNumber > Slots.Count)
-        {
-            Smart.BaseSlotNumber = 0;
-        }
-
-        if (Smart.BaseGearNumber > 0 && Gears.All(g => g.No != Smart.BaseGearNumber))
-        {
-            Smart.BaseGearNumber = 0;
-        }
-
         NormalizeSchedules();
     }
 
-    /// <summary>时间表自修复：补 Id、修时间、清理失效目标；目标全部失效时回退到第一个槽位/挡位。</summary>
+    /// <summary>时间表自修复：补 Id、修时间、清理失效目标；没带标记的失效目标回退到第一个槽位/挡位。</summary>
     private void NormalizeSchedules()
     {
         var result = new List<ScheduleEntry>();
@@ -704,9 +696,18 @@ public sealed class CurveLibrary
             }
 
             entry.Normalize();
-            if (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) ||
-                (kind == ScheduleTargetKind.Slot && number > Slots.Count) ||
-                (kind == ScheduleTargetKind.Gear && Gears.All(g => g.No != number)))
+
+            // 开了智能却没有自己的配置（手改文件）时补一份全局配置；之后两者互不影响
+            if (entry.SmartEnabled && entry.SmartConfig is null)
+            {
+                entry.SmartConfig = Smart.Clone();
+            }
+
+            // 目标已被删除的条目保留原目标键和标记，等用户在那一行重新选目标（E10）；这里只修没带标记的失效目标
+            if (!entry.TargetMissing &&
+                (!ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) ||
+                 (kind == ScheduleTargetKind.Slot && number > Slots.Count) ||
+                 (kind == ScheduleTargetKind.Gear && Gears.All(g => g.No != number))))
             {
                 entry.Target = Slots.Count > 0
                     ? ScheduleTarget.SlotKey(1)
@@ -815,7 +816,29 @@ public sealed class CoolerDeviceState
 
     public List<CoolerSlotState> Slots { get; init; } = [];
 
+    /// <summary>设备当前的实际输出（%）。</summary>
     public int Duty { get; init; }
+
+    /// <summary>手动基准风速（%）：基础为 MANUAL 时设备按它出风。</summary>
+    public int ManualDuty { get; init; }
+
+    /// <summary>手动基准来自 PC 的挡位序号（1–8）；0 表示自定义手动，不是来自挡位。</summary>
+    public int GearNumber { get; init; }
+
+    /// <summary>附加开关：智能调节在运行（设备 direct 为 1，输出由 PC 下发）。</summary>
+    public bool SmartOn { get; init; }
+
+    /// <summary>附加开关：时间表接管中（设备 direct 为 2）。</summary>
+    public bool SchedOn { get; init; }
+
+    /// <summary>时间表当前时段是否开智能。</summary>
+    public bool SchedSmart { get; init; }
+
+    /// <summary>校准接管：0 无，1 CALIB，2 AMBIENT。</summary>
+    public int Calibration { get; init; }
+
+    /// <summary>设备最近一次基础变化的来源：p 电脑，k 设备按键。</summary>
+    public char LastSource { get; init; }
 
     public int FrequencyHz { get; init; }
 
