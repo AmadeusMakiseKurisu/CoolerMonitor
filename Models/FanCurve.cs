@@ -387,6 +387,7 @@ public sealed class GearProfile : INotifyPropertyChanged
     private int _no;
     private string _name = string.Empty;
     private int _dutyPercent;
+    private bool _deleteArmed;
 
     public GearProfile()
     {
@@ -465,6 +466,30 @@ public sealed class GearProfile : INotifyPropertyChanged
     [JsonIgnore]
     public string RpmText => string.Create(CultureInfo.InvariantCulture, $"{Rpm:N0} RPM");
 
+    /// <summary>
+    /// 行删除按钮的两步确认状态（只用于界面，不持久化）：第一次点为 true（显示红色 ×），
+    /// 第二次才真正删除；无超时，点页面其它位置复位。与槽位/时间表行共用同一套交互。
+    /// </summary>
+    [JsonIgnore]
+    public bool DeleteArmed
+    {
+        get => _deleteArmed;
+        set
+        {
+            if (_deleteArmed == value)
+            {
+                return;
+            }
+
+            _deleteArmed = value;
+            OnPropertyChanged(nameof(DeleteArmed));
+            OnPropertyChanged(nameof(DeleteLabel));
+        }
+    }
+
+    [JsonIgnore]
+    public string DeleteLabel => _deleteArmed ? "×" : "−";
+
     public event PropertyChangedEventHandler? PropertyChanged;
 
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
@@ -510,6 +535,12 @@ public sealed class CurveLibrary
 
     /// <summary>时间表条目（v2 新增）；到点由 PC 下发 #SCHED 接管。</summary>
     public ObservableCollection<ScheduleEntry> Schedules { get; set; } = [];
+
+    /// <summary>
+    /// 时间表总开关（v3.2.0）：关闭时计划仍可计算用于预览，但不再评估/接管；
+    /// 旧配置没有这个键时为 true。
+    /// </summary>
+    public bool ScheduleMasterEnabled { get; set; } = true;
 
     public CurveProfile? GetProfile(string? id)
     {

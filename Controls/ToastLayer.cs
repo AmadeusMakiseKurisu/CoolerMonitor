@@ -61,12 +61,14 @@ internal static class ToastPalette
 
 /// <summary>
 /// 浮窗层：铺满内容区，卡片只在顶部居中弹出、距顶 10 像素。
-/// 最新一条完整显示；旧条被推到下面，收拢成 24 像素标题条，向上一条的底边重叠 6 像素，
-/// 越靠下越窄越淡，最多 4 条。鼠标移到这一叠上时全部展开并暂停计时，移开后重新收拢。
+/// 最新一条完整显示；旧条被推到下面，收拢成 30 像素标题条，向上一条的底边重叠 6 像素，
+/// 越靠下越窄越淡（深度 0/1/2 的透明度 1 / 0.78 / 0.56），最多 3 条；
+/// 第 4 条到达时最早一条立即开始退场动画，退场结束再移除。
+/// 鼠标移到这一叠上时全部展开并暂停计时，移开后重新收拢。
 /// </summary>
 public sealed class ToastLayer : Grid
 {
-    private const int MaxToasts = 4;
+    private const int MaxToasts = 3;
     private const double TopMargin = 10;
     private const double CardWidth = 420;
     private const double CollapsedHeight = 30;
@@ -79,12 +81,12 @@ public sealed class ToastLayer : Grid
     private const double SlideDistance = 8;
     private const double StackStepSeconds = 0.18;
     private const double ExpandSeconds = 0.2;
-    private const double MinStackOpacity = 0.55;
-    private const double DepthOpacityStep = 0.16;
+
+    /// <summary>层叠深度对应的透明度：越早的越淡。</summary>
+    private static readonly double[] DepthOpacities = [1.0, 0.78, 0.56];
 
     private sealed class ToastEntry
     {
-        public string? MergeKey;
         public required NoticeCardView View;
         public required ScaleTransform Scale;
         public required TranslateTransform Push;
@@ -124,7 +126,8 @@ public sealed class ToastLayer : Grid
     }
 
     /// <summary>
-    /// 弹出一条浮窗。mergeKey 相同且已在显示时只更新内容并重新计时，不新增第二条。
+    /// 弹出一条浮窗。每条通知独立显示、独立计时，不再按 mergeKey 合并（v3.2.0 起相同
+    /// key 或相同文案也各自成条）；mergeKey 仅为兼容调用方保留，不再参与合并。
     /// source 是卡片顶部显示的来源文字（时间表、智能调节、设备端、系统等），为空时显示「系统」。
     /// </summary>
     public void ShowToast(string message, ToastTone tone, string? mergeKey = null, string source = "系统")
@@ -135,22 +138,10 @@ public sealed class ToastLayer : Grid
             return;
         }
 
-        string content = message ?? string.Empty;
-
-        if (!string.IsNullOrEmpty(mergeKey))
-        {
-            ToastEntry? existing = _toasts.FirstOrDefault(t => t.MergeKey == mergeKey);
-            if (existing is not null)
-            {
-                UpdateExistingToast(existing, content, tone, source);
-                return;
-            }
-        }
-
-        AddToast(content, tone, source, mergeKey);
+        AddToast(message ?? string.Empty, tone, source);
     }
 
-    private void AddToast(string message, ToastTone tone, string source, string? mergeKey)
+    private void AddToast(string message, ToastTone tone, string source)
     {
         NoticeCardView view = NoticeCardView.Create(tone, source, DateTime.Now, message);
         Border card = view.Card;
@@ -171,7 +162,6 @@ public sealed class ToastLayer : Grid
 
         var entry = new ToastEntry
         {
-            MergeKey = mergeKey,
             View = view,
             Scale = scale,
             Push = push,
@@ -193,24 +183,31 @@ public sealed class ToastLayer : Grid
         _toasts.Insert(0, entry);
         _stack.Children.Insert(0, card);
 
-        // 最多 4 条：超出的最旧一条直接移除，不做退场动画
-        while (_toasts.Count > MaxToasts)
+        // 最多 3 条可见：第 4 条到达时最早一条立即开始退场动画（不等它的 4 秒计时），
+        // 由 DismissTimer 在退场动画结束后再移除；正在退场的条不重复触发
+        if (_toasts.Count(t => !t.IsClosing) > MaxToasts)
         {
-            ToastEntry oldest = _toasts[^1];
-            oldest.HoldTimer.Stop();
-            oldest.DismissTimer.Stop();
-            _toasts.RemoveAt(_toasts.Count - 1);
-            _stack.Children.Remove(oldest.Card);
+            ToastEntry? oldest = _toasts.LastOrDefault(t => !t.IsClosing);
+            if (oldest is not null)
+            {
+                BeginDismiss(oldest);
+            }
         }
 
-        // 量出完整卡片高度，随后由层叠状态决定实际高度（完整或 24 像素标题条）
+        // 量出完整卡片高度，随后由层叠状态决定实际高度（完整或 30 像素标题条）
         card.Measure(new Size(CardWidth, double.PositiveInfinity));
         entry.FullHeight = Math.Max(CollapsedHeight, card.DesiredSize.Height);
         card.Height = entry.FullHeight;
 
+        int visibleDepth = 0;
         for (int i = 0; i < _toasts.Count; i++)
         {
-            ApplyVisualState(_toasts[i], i, animate: i != 0);
+            ToastEntry current = _toasts[i];
+            ApplyVisualState(current, i, visibleDepth, animate: i != 0);
+            if (!current.IsClosing)
+            {
+                visibleDepth++;
+            }
         }
 
         _stack.UpdateLayout();
@@ -232,7 +229,9 @@ public sealed class ToastLayer : Grid
     }
 
     /// <summary>层叠状态：完整或收拢、展开或叠放、缩放与淡出程度。</summary>
-    private void ApplyVisualState(ToastEntry entry, int depth, bool animate, double seconds = StackStepSeconds)
+    /// <param name="depth">布局槽深度（含正在退场的条），决定高度、外边距、缩放和 Z 序。</param>
+    /// <param name="opacityDepth">可见条深度（不含正在退场的条），决定 1 / 0.78 / 0.56 的透明度。</param>
+    private void ApplyVisualState(ToastEntry entry, int depth, int opacityDepth, bool animate, double seconds = StackStepSeconds)
     {
         bool expanded = _isHovered;
         double targetHeight = expanded || depth == 0 ? entry.FullHeight : CollapsedHeight;
@@ -243,7 +242,7 @@ public sealed class ToastLayer : Grid
             ? 0
             : expanded
                 ? 1
-                : Math.Max(MinStackOpacity, 1 - depth * DepthOpacityStep);
+                : DepthOpacity(opacityDepth);
 
         Panel.SetZIndex(entry.Card, 100 - depth);
 
@@ -315,9 +314,9 @@ public sealed class ToastLayer : Grid
             });
     }
 
-    private static void AnimateOpacity(ToastEntry entry, double target, double seconds, double? fromOverride = null)
+    private static void AnimateOpacity(ToastEntry entry, double target, double seconds)
     {
-        double from = fromOverride ?? entry.Card.Opacity;
+        double from = entry.Card.Opacity;
         entry.Card.Opacity = target;
         entry.TargetOpacity = target;
         entry.Card.BeginAnimation(
@@ -376,44 +375,23 @@ public sealed class ToastLayer : Grid
         }
     }
 
-    private void UpdateExistingToast(ToastEntry entry, string message, ToastTone tone, string source)
+    /// <summary>可见深度对应的透明度：深度 0/1/2 = 1 / 0.78 / 0.56。</summary>
+    private static double DepthOpacity(int depth) =>
+        depth < DepthOpacities.Length ? DepthOpacities[depth] : DepthOpacities[^1];
+
+    /// <summary>按当前层叠状态刷新所有卡片；可见深度不计正在退场的条。</summary>
+    private void ApplyAllVisuals(bool animate, double seconds = StackStepSeconds)
     {
-        Dictionary<ToastEntry, double> oldTops = SnapshotTops();
-        bool wasClosing = entry.IsClosing;
-        double oldOpacity = entry.Card.Opacity;
-
-        if (wasClosing)
+        int visibleDepth = 0;
+        for (int i = 0; i < _toasts.Count; i++)
         {
-            entry.IsClosing = false;
-            entry.DismissTimer.Stop();
+            ToastEntry entry = _toasts[i];
+            ApplyVisualState(entry, i, visibleDepth, animate, seconds);
+            if (!entry.IsClosing)
+            {
+                visibleDepth++;
+            }
         }
-
-        entry.View.Update(source, DateTime.Now, message);
-        entry.View.ApplyTone(tone);
-
-        // 重新量完整高度（会临时清掉高度/外边距动画），再按当前层叠状态恢复
-        entry.FullHeight = MeasureFullHeight(entry.Card);
-        ApplyVisualState(entry, _toasts.IndexOf(entry), animate: false);
-        _stack.UpdateLayout();
-        AnimatePushFrom(oldTops);
-
-        if (wasClosing)
-        {
-            AnimateOpacity(entry, entry.TargetOpacity, ExpandSeconds, fromOverride: oldOpacity);
-        }
-
-        ResetHold(entry);
-    }
-
-    private static double MeasureFullHeight(Border card)
-    {
-        double width = double.IsNaN(card.Width) ? CardWidth : card.Width;
-        card.BeginAnimation(HeightProperty, null);
-        card.BeginAnimation(MarginProperty, null);
-        card.Height = double.NaN;
-        card.Margin = new Thickness(0);
-        card.Measure(new Size(width, double.PositiveInfinity));
-        return Math.Max(CollapsedHeight, card.DesiredSize.Height);
     }
 
     private void SetHovered(bool hovered)
@@ -433,10 +411,7 @@ public sealed class ToastLayer : Grid
             ResumeAllHolds();
         }
 
-        for (int i = 0; i < _toasts.Count; i++)
-        {
-            ApplyVisualState(_toasts[i], i, animate: true, seconds: ExpandSeconds);
-        }
+        ApplyAllVisuals(animate: true, seconds: ExpandSeconds);
     }
 
     private void PauseAllHolds()
@@ -488,25 +463,6 @@ public sealed class ToastLayer : Grid
         entry.HoldTimer.Start();
     }
 
-    private void ResetHold(ToastEntry entry)
-    {
-        if (entry.IsClosing)
-        {
-            return;
-        }
-
-        entry.RemainingMs = HoldSeconds * 1000;
-        entry.Clock.Reset();
-        if (_isHovered)
-        {
-            entry.HoldTimer.Stop();
-            return;
-        }
-
-        entry.Clock.Start();
-        entry.HoldTimer.Start();
-    }
-
     private void OnHoldTick(ToastEntry entry)
     {
         if (entry.IsClosing || _isHovered)
@@ -540,6 +496,16 @@ public sealed class ToastLayer : Grid
                 EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
             });
 
+        // 退场同时向下滑一小段；动画结束后由 DismissTimer 移除
+        double fromSlide = entry.Slide.Y;
+        entry.Slide.Y = fromSlide;
+        entry.Slide.BeginAnimation(
+            TranslateTransform.YProperty,
+            new DoubleAnimation(fromSlide, SlideDistance, TimeSpan.FromSeconds(FadeOutSeconds))
+            {
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+            });
+
         entry.DismissTimer.Stop();
         entry.DismissTimer.Start();
     }
@@ -567,10 +533,7 @@ public sealed class ToastLayer : Grid
         _toasts.RemoveAt(index);
         _stack.Children.Remove(entry.Card);
 
-        for (int i = 0; i < _toasts.Count; i++)
-        {
-            ApplyVisualState(_toasts[i], i, animate: true);
-        }
+        ApplyAllVisuals(animate: true);
 
         _stack.UpdateLayout();
         AnimatePushFrom(oldTops);

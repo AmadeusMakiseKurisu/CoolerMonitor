@@ -43,6 +43,8 @@ public static class SettingsStore
                     {
                         loaded.NoiseMicrophoneId = string.Empty;
                     }
+                    // 时间表让出键：去重、清理超过 8 天、最多 200 条（键随 config.json 保存）
+                    loaded.NormalizeScheduleYields();
                     return loaded;
                 }
             }
@@ -63,6 +65,8 @@ public static class SettingsStore
     {
         try
         {
+            // 让出键在落盘前也做一次规范化：长会话里累积的过期/重复键不会写进 config.json。
+            settings.NormalizeScheduleYields();
             Directory.CreateDirectory(SettingsDirectory);
             string tempPath = SettingsFilePath + ".tmp";
             string json = JsonSerializer.Serialize(settings, JsonOptions);

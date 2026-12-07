@@ -499,7 +499,7 @@
                                         </Grid>
 
                                         <!-- 风速：预设风速条（基础是 MANUAL 时可拖，填充用流动渐变）+ 智能生效时出现的智能风速条；
-                                             两行各有一组自己的百分比与转速读数，两列左右对齐；PWM 属于设备设置，只在预设行显示 -->
+                                             两行各有一组自己的百分比与转速读数，两列左右对齐；PWM 是设备全局设置，两行都显示同一个值 -->
                                         <Grid Margin="0,0,0,5">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="72" />
@@ -528,7 +528,7 @@
                                                     VerticalAlignment="Center" />
                                             <Border x:Name="SmartSpeedRow"
                                                     Grid.Row="1"
-                                                    Grid.ColumnSpan="4"
+                                                    Grid.ColumnSpan="5"
                                                     Height="0"
                                                     Opacity="0"
                                                     Visibility="Collapsed"
@@ -539,6 +539,7 @@
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="62" />
                                                         <ColumnDefinition Width="70" />
+                                                        <ColumnDefinition Width="86" />
                                                     </Grid.ColumnDefinitions>
                                                     <TextBlock Text="智能风速"
                                                                AutomationProperties.AutomationId="SmartSpeedLabel"
@@ -568,6 +569,14 @@
                                                                HorizontalAlignment="Right"
                                                                Margin="0,0,6,0"
                                                                ToolTip="按设备实际输出换算的转速，不是实测 tach" />
+                                                    <TextBlock x:Name="SmartPwmText"
+                                                               Grid.Column="4"
+                                                               Text="--"
+                                                               FontSize="10.5"
+                                                               Foreground="{DynamicResource TextMutedBrush}"
+                                                               VerticalAlignment="Center"
+                                                               HorizontalAlignment="Right"
+                                                               ToolTip="设备回报的 PWM 频率，与预设行同一个全局值" />
                                                 </Grid>
                                             </Border>
                                             <TextBlock x:Name="PresetDutyText"
@@ -775,12 +784,6 @@
                                 <Setter Property="FontSize" Value="11" />
                                 <Setter Property="Padding" Value="8,0,24,0" />
                             </Style>
-                            <Style x:Key="CurveRowButton" TargetType="Button" BasedOn="{StaticResource SmallSubtleButtonStyle}">
-                                <Setter Property="MinWidth" Value="24" />
-                                <Setter Property="Height" Value="24" />
-                                <Setter Property="Padding" Value="4,0" />
-                                <Setter Property="FontSize" Value="10.5" />
-                            </Style>
                         </Grid.Resources>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
@@ -841,6 +844,7 @@
                                                 <RowDefinition Height="Auto" />
                                                 <RowDefinition Height="Auto" />
                                                 <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
                                             </Grid.RowDefinitions>
 
                                             <Grid Grid.Row="0" Margin="0,0,0,6">
@@ -860,8 +864,34 @@
                                                         ToolTip="添加自动槽位（3–8 个，手动模式固定在最后）" />
                                             </Grid>
 
+                                            <!-- 列头：与挡位页统一（序号、名称、占空比、RPM、应用、拖动；删除在卡片外） -->
+                                            <Grid Grid.Row="1" Margin="2,0,2,4">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="26" />
+                                                </Grid.ColumnDefinitions>
+                                                <Grid Grid.Column="0">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="30" />
+                                                        <ColumnDefinition Width="110" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="64" />
+                                                        <ColumnDefinition Width="84" />
+                                                        <ColumnDefinition Width="54" />
+                                                        <ColumnDefinition Width="26" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Text="序号" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
+                                                    <TextBlock Grid.Column="1" Text="名称" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="4,0,0,0" />
+                                                    <TextBlock Grid.Column="2" Text="曲线" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="5,0,0,0" />
+                                                    <TextBlock Grid.Column="3" Text="占空比 %" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                    <TextBlock Grid.Column="4" Text="转速 RPM" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                    <TextBlock Grid.Column="5" Text="应用" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
+                                                    <TextBlock Grid.Column="6" Text="拖动" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
+                                                </Grid>
+                                            </Grid>
+
                                             <ListBox x:Name="CurveSlotListBox"
-                                                     Grid.Row="1"
+                                                     Grid.Row="2"
                                                      ItemsSource="{Binding CurveSlots}"
                                                      SelectionChanged="CurveSlotListBox_SelectionChanged"
                                                      PreviewMouseLeftButtonDown="CurveSlotListBox_PreviewMouseLeftButtonDown"
@@ -884,78 +914,111 @@
                                                 </ListBox.ItemContainerStyle>
                                                 <ListBox.ItemTemplate>
                                                     <DataTemplate>
-                                                        <Border Background="{DynamicResource SubtleSurfaceBrush}"
-                                                                BorderBrush="{DynamicResource CardBorderBrush}"
-                                                                BorderThickness="1"
-                                                                CornerRadius="7"
-                                                                Padding="6,5">
-                                                            <Grid>
-                                                                <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="24" />
-                                                                    <ColumnDefinition Width="120" />
-                                                                    <ColumnDefinition Width="*" />
-                                                                    <ColumnDefinition Width="28" />
-                                                                    <ColumnDefinition Width="24" />
-                                                                </Grid.ColumnDefinitions>
-                                                                <Border Width="20"
-                                                                        Height="20"
-                                                                        CornerRadius="5"
-                                                                        Background="{DynamicResource TrackBackgroundBrush}"
-                                                                        VerticalAlignment="Center">
-                                                                    <TextBlock Text="{Binding Position}"
-                                                                               FontSize="10"
-                                                                               FontWeight="SemiBold"
-                                                                               Foreground="{DynamicResource TextSecondaryBrush}"
-                                                                               HorizontalAlignment="Center"
-                                                                               VerticalAlignment="Center" />
-                                                                </Border>
-                                                                <TextBox Grid.Column="1"
-                                                                         Style="{StaticResource CurveSlotNameBox}"
-                                                                         Text="{Binding SlotName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                                         LostFocus="SlotNameBox_LostFocus"
-                                                                         ToolTip="槽位名（ASCII，最多 8 字符，不可为 MANUAL）" />
-                                                                <ComboBox Grid.Column="2"
-                                                                          Style="{StaticResource CurveSlotCombo}"
-                                                                          ItemsSource="{Binding Profiles, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
-                                                                          SelectedItem="{Binding Profile, Mode=TwoWay}"
-                                                                          SelectionChanged="SlotCurveCombo_SelectionChanged"
-                                                                          ToolTip="{Binding CurveSummary}"
-                                                                          HorizontalAlignment="Left"
-                                                                          MaxWidth="300"
-                                                                          Margin="5,0">
-                                                                    <ComboBox.ItemTemplate>
-                                                                        <DataTemplate>
-                                                                            <TextBlock Text="{Binding Name}"
-                                                                                       FontSize="11"
-                                                                                       TextTrimming="CharacterEllipsis" />
-                                                                        </DataTemplate>
-                                                                    </ComboBox.ItemTemplate>
-                                                                </ComboBox>
-                                                                <Border Grid.Column="3"
-                                                                        Width="26"
-                                                                        Height="26"
-                                                                        Background="Transparent"
-                                                                        Cursor="SizeAll"
-                                                                        Tag="SlotDragHandle"
-                                                                        ToolTip="拖动调整设备模式顺序">
-                                                                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                                                                        <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
-                                                                        <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
-                                                                        <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
-                                                                    </StackPanel>
-                                                                </Border>
-                                                                <Button Grid.Column="4"
-                                                                        Style="{StaticResource CurveRowButton}"
-                                                                        Content="−"
-                                                                        Click="DeleteSlotButton_Click"
-                                                                        ToolTip="删除槽位（曲线保留在库中），至少保留 3 个" />
-                                                            </Grid>
-                                                        </Border>
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <Border Grid.Column="0"
+                                                                    Background="{DynamicResource SubtleSurfaceBrush}"
+                                                                    BorderBrush="{DynamicResource CardBorderBrush}"
+                                                                    BorderThickness="1"
+                                                                    CornerRadius="7"
+                                                                    Padding="6,5">
+                                                                <Grid>
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="30" />
+                                                                        <ColumnDefinition Width="110" />
+                                                                        <ColumnDefinition Width="*" />
+                                                                        <ColumnDefinition Width="64" />
+                                                                        <ColumnDefinition Width="84" />
+                                                                        <ColumnDefinition Width="54" />
+                                                                        <ColumnDefinition Width="26" />
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <Border Width="20"
+                                                                            Height="20"
+                                                                            CornerRadius="5"
+                                                                            Background="{DynamicResource TrackBackgroundBrush}"
+                                                                            VerticalAlignment="Center">
+                                                                        <TextBlock Text="{Binding Position}"
+                                                                                   FontSize="10"
+                                                                                   FontWeight="SemiBold"
+                                                                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                                                                   HorizontalAlignment="Center"
+                                                                                   VerticalAlignment="Center" />
+                                                                    </Border>
+                                                                    <TextBox Grid.Column="1"
+                                                                             Style="{StaticResource CurveSlotNameBox}"
+                                                                             Text="{Binding SlotName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                             LostFocus="SlotNameBox_LostFocus"
+                                                                             ToolTip="槽位名（ASCII，最多 8 字符，不可为 MANUAL）" />
+                                                                    <ComboBox Grid.Column="2"
+                                                                              Style="{StaticResource CurveSlotCombo}"
+                                                                              ItemsSource="{Binding Profiles, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                                              SelectedItem="{Binding Profile, Mode=TwoWay}"
+                                                                              SelectionChanged="SlotCurveCombo_SelectionChanged"
+                                                                              ToolTip="{Binding CurveSummary}"
+                                                                              HorizontalAlignment="Left"
+                                                                              MaxWidth="300"
+                                                                              Margin="5,0">
+                                                                        <ComboBox.ItemTemplate>
+                                                                            <DataTemplate>
+                                                                                <TextBlock Text="{Binding Name}"
+                                                                                           FontSize="11"
+                                                                                           TextTrimming="CharacterEllipsis" />
+                                                                            </DataTemplate>
+                                                                        </ComboBox.ItemTemplate>
+                                                                    </ComboBox>
+                                                                    <TextBlock Grid.Column="3"
+                                                                               Text="{Binding CurveDutyText}"
+                                                                               FontSize="10.5"
+                                                                               Foreground="{DynamicResource TextMutedBrush}"
+                                                                               VerticalAlignment="Center"
+                                                                               Margin="8,0,0,0"
+                                                                               ToolTip="槽位曲线上最高点的占空比（预览）" />
+                                                                    <TextBlock Grid.Column="4"
+                                                                               Text="{Binding CurveRpmText}"
+                                                                               FontSize="10.5"
+                                                                               Foreground="{DynamicResource TextMutedBrush}"
+                                                                               VerticalAlignment="Center"
+                                                                               Margin="8,0,0,0"
+                                                                               ToolTip="槽位曲线上最高点的 RPM（按占空比换算，仅预览）" />
+                                                                    <Button Grid.Column="5"
+                                                                            Style="{StaticResource CurveRowButton}"
+                                                                            Content="应用"
+                                                                            Click="SlotApplyButton_Click"
+                                                                            ToolTip="把基础切换到该槽位（#MODE 序号）；智能开关保持；时间表接管中/校准中不可用" />
+                                                                    <Border Grid.Column="6"
+                                                                            Width="26"
+                                                                            Height="26"
+                                                                            Background="Transparent"
+                                                                            Cursor="SizeAll"
+                                                                            Tag="SlotDragHandle"
+                                                                            ToolTip="拖动调整设备模式顺序">
+                                                                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                                                                            <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
+                                                                            <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
+                                                                            <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
+                                                                        </StackPanel>
+                                                                    </Border>
+                                                                </Grid>
+                                                            </Border>
+
+                                                            <!-- 删除在卡片外：默认淡灰 −，第一次点变红色 ×，第二次才删除；无超时 -->
+                                                            <Button Grid.Column="1"
+                                                                    Style="{StaticResource RowDeleteButton}"
+                                                                    Content="{Binding DeleteLabel}"
+                                                                    Tag="SlotDelete"
+                                                                    Click="DeleteSlotButton_Click"
+                                                                    Margin="4,0,0,0"
+                                                                    VerticalAlignment="Center"
+                                                                    ToolTip="删除槽位（曲线保留在库中），至少保留 3 个；第一次点显示 ×，再点一次确认" />
+                                                        </Grid>
                                                     </DataTemplate>
                                                 </ListBox.ItemTemplate>
                                             </ListBox>
 
-                                            <TextBlock Grid.Row="2"
+                                            <TextBlock Grid.Row="3"
                                                        Text="槽位 = 设备自动模式；槽位名会显示在 OLED 的 Mode 行。拖动右侧三线调整顺序，手动模式固定在最后。"
                                                        FontSize="10"
                                                        Foreground="{DynamicResource TextMutedBrush}"
@@ -1207,21 +1270,26 @@
 
                                         <Grid Grid.Row="1" Margin="2,0,2,4">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="36" />
-                                                <ColumnDefinition Width="140" />
-                                                <ColumnDefinition Width="80" />
-                                                <ColumnDefinition Width="100" />
-                                                <ColumnDefinition Width="80" />
                                                 <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="58" />
-                                                <ColumnDefinition Width="28" />
+                                                <ColumnDefinition Width="26" />
                                             </Grid.ColumnDefinitions>
-                                            <TextBlock Text="序号" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
-                                            <TextBlock Grid.Column="1" Text="名称" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
-                                            <TextBlock Grid.Column="2" Text="占空比 %" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
-                                            <TextBlock Grid.Column="3" Text="转速 RPM" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
-                                            <TextBlock Grid.Column="4" Text="下发" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
-                                            <TextBlock Grid.Column="5" Text="说明" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                            <Grid Grid.Column="0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="36" />
+                                                    <ColumnDefinition Width="140" />
+                                                    <ColumnDefinition Width="80" />
+                                                    <ColumnDefinition Width="100" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="54" />
+                                                    <ColumnDefinition Width="26" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="序号" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                <TextBlock Grid.Column="1" Text="名称" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                <TextBlock Grid.Column="2" Text="占空比 %" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                <TextBlock Grid.Column="3" Text="转速 RPM" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                <TextBlock Grid.Column="5" Text="应用" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
+                                                <TextBlock Grid.Column="6" Text="拖动" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
+                                            </Grid>
                                         </Grid>
 
                                         <ItemsControl x:Name="GearItemsControl"
@@ -1233,84 +1301,86 @@
                                                       LostMouseCapture="GearItemsControl_LostMouseCapture">
                                             <ItemsControl.ItemTemplate>
                                                 <DataTemplate>
-                                                    <Border Background="{DynamicResource SubtleSurfaceBrush}"
-                                                            BorderBrush="{DynamicResource CardBorderBrush}"
-                                                            BorderThickness="1"
-                                                            CornerRadius="7"
-                                                            Padding="5,4"
-                                                            Margin="0,0,0,4">
-                                                        <Grid>
-                                                            <Grid.ColumnDefinitions>
-                                                                <ColumnDefinition Width="36" />
-                                                                <ColumnDefinition Width="140" />
-                                                                <ColumnDefinition Width="80" />
-                                                                <ColumnDefinition Width="100" />
-                                                                <ColumnDefinition Width="80" />
-                                                                <ColumnDefinition Width="*" />
-                                                                <ColumnDefinition Width="58" />
-                                                                <ColumnDefinition Width="28" />
-                                                            </Grid.ColumnDefinitions>
-                                                            <StackPanel Orientation="Horizontal"
-                                                                        VerticalAlignment="Center"
-                                                                        Margin="6,0,0,0">
-                                                                <TextBlock Text="≡"
-                                                                           Tag="GearDragHandle"
-                                                                           Cursor="SizeNS"
-                                                                           FontSize="12"
-                                                                           Foreground="{DynamicResource TextMutedBrush}"
-                                                                           VerticalAlignment="Center"
-                                                                           Margin="0,0,5,0"
-                                                                           ToolTip="拖动调整挡位顺序" />
-                                                                <TextBlock Text="{Binding No}"
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border Grid.Column="0"
+                                                                Background="{DynamicResource SubtleSurfaceBrush}"
+                                                                BorderBrush="{DynamicResource CardBorderBrush}"
+                                                                BorderThickness="1"
+                                                                CornerRadius="7"
+                                                                Padding="5,4"
+                                                                Margin="0,0,0,4">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="36" />
+                                                                    <ColumnDefinition Width="140" />
+                                                                    <ColumnDefinition Width="80" />
+                                                                    <ColumnDefinition Width="100" />
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="54" />
+                                                                    <ColumnDefinition Width="26" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <TextBlock Grid.Column="0"
+                                                                           Text="{Binding No}"
                                                                            FontSize="11"
                                                                            FontWeight="SemiBold"
                                                                            Foreground="{DynamicResource TextSecondaryBrush}"
-                                                                           VerticalAlignment="Center" />
-                                                            </StackPanel>
-                                                            <TextBox Grid.Column="1"
-                                                                     Style="{StaticResource CurveSlotNameBox}"
-                                                                     Text="{Binding Name, Mode=OneWay}"
-                                                                     Tag="Name"
-                                                                     LostFocus="GearNameBox_LostFocus"
-                                                                     PreviewKeyDown="GearBox_PreviewKeyDown"
-                                                                     Margin="0,0,4,0" />
-                                                            <TextBox Grid.Column="2"
-                                                                     Style="{StaticResource CurveSlotNameBox}"
-                                                                     Text="{Binding DutyPercent, Mode=OneWay}"
-                                                                     Tag="Duty"
-                                                                     LostFocus="GearDutyBox_LostFocus"
-                                                                     PreviewKeyDown="GearBox_PreviewKeyDown"
-                                                                     Margin="0,0,4,0" />
-                                                            <TextBlock Grid.Column="3"
-                                                                       Text="{Binding RpmText}"
-                                                                       FontSize="10.5"
-                                                                       Foreground="{DynamicResource TextMutedBrush}"
-                                                                       VerticalAlignment="Center"
-                                                                       Margin="8,0,0,0" />
-                                                            <TextBlock Grid.Column="4"
-                                                                       Text="{Binding DutyText}"
-                                                                       FontSize="10.5"
-                                                                       Foreground="{DynamicResource TextMutedBrush}"
-                                                                       VerticalAlignment="Center"
-                                                                       Margin="8,0,0,0" />
-                                                            <TextBlock Grid.Column="5"
-                                                                       Text="手动基础，带挡位序号"
-                                                                       FontSize="10"
-                                                                       Foreground="{DynamicResource TextMutedBrush}"
-                                                                       VerticalAlignment="Center"
-                                                                       Margin="8,0,0,0" />
-                                                            <Button Grid.Column="6"
-                                                                    Style="{StaticResource CurveRowButton}"
-                                                                    Content="应用"
-                                                                    Click="GearApplyButton_Click"
-                                                                    ToolTip="把基础设为该挡位并发送 #BASE 序号 风速；智能开着也能用，时间表接管中不可用" />
-                                                            <Button Grid.Column="7"
-                                                                    Style="{StaticResource CurveRowButton}"
-                                                                    Content="−"
-                                                                    Click="GearDeleteButton_Click"
-                                                                    ToolTip="删除该挡位（至少保留 1 个）；正以它为基础时设备保持风速，改点亮 MANUAL" />
-                                                        </Grid>
-                                                    </Border>
+                                                                           VerticalAlignment="Center"
+                                                                           Margin="8,0,0,0" />
+                                                                <TextBox Grid.Column="1"
+                                                                         Style="{StaticResource CurveSlotNameBox}"
+                                                                         Text="{Binding Name, Mode=OneWay}"
+                                                                         Tag="Name"
+                                                                         LostFocus="GearNameBox_LostFocus"
+                                                                         PreviewKeyDown="GearBox_PreviewKeyDown"
+                                                                         Margin="0,0,4,0" />
+                                                                <TextBox Grid.Column="2"
+                                                                         Style="{StaticResource CurveSlotNameBox}"
+                                                                         Text="{Binding DutyPercent, Mode=OneWay}"
+                                                                         Tag="Duty"
+                                                                         LostFocus="GearDutyBox_LostFocus"
+                                                                         PreviewKeyDown="GearBox_PreviewKeyDown"
+                                                                         Margin="0,0,4,0" />
+                                                                <TextBlock Grid.Column="3"
+                                                                           Text="{Binding RpmText}"
+                                                                           FontSize="10.5"
+                                                                           Foreground="{DynamicResource TextMutedBrush}"
+                                                                           VerticalAlignment="Center"
+                                                                           Margin="8,0,0,0" />
+                                                                <Button Grid.Column="5"
+                                                                        Style="{StaticResource CurveRowButton}"
+                                                                        Content="应用"
+                                                                        Click="GearApplyButton_Click"
+                                                                        ToolTip="把基础设为该挡位并发送 #BASE 序号 风速；智能开着也能用，时间表接管中不可用" />
+                                                                <Border Grid.Column="6"
+                                                                        Width="26"
+                                                                        Height="26"
+                                                                        Background="Transparent"
+                                                                        Cursor="SizeAll"
+                                                                        Tag="GearDragHandle"
+                                                                        ToolTip="拖动调整挡位顺序">
+                                                                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                                                                        <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
+                                                                        <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
+                                                                        <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
+                                                                    </StackPanel>
+                                                                </Border>
+                                                            </Grid>
+                                                        </Border>
+
+                                                        <!-- 删除在卡片外：默认淡灰 −，第一次点变红色 ×，第二次才删除；无超时 -->
+                                                        <Button Grid.Column="1"
+                                                                Style="{StaticResource RowDeleteButton}"
+                                                                Content="{Binding DeleteLabel}"
+                                                                Tag="GearDelete"
+                                                                Click="GearDeleteButton_Click"
+                                                                Margin="4,0,0,4"
+                                                                VerticalAlignment="Center"
+                                                                ToolTip="删除该挡位（至少保留 1 个）；第一次点显示 ×，再点一次确认" />
+                                                    </Grid>
                                                 </DataTemplate>
                                             </ItemsControl.ItemTemplate>
                                         </ItemsControl>
@@ -1695,6 +1765,8 @@
                                     </Setter.Value>
                                 </Setter>
                             </Style>
+                            <!-- 时间表行删除：与槽位/挡位共用 RowDeleteButton（在卡片外、两步确认） -->
+                            <Style x:Key="ScheduleRowDeleteButton" TargetType="Button" BasedOn="{StaticResource RowDeleteButton}" />
                         </Grid.Resources>
 
                         <Grid.RowDefinitions>
@@ -1730,27 +1802,59 @@
                                                Foreground="#34D399"
                                                VerticalAlignment="Center" />
                                 </Border>
+                                <Border Background="{DynamicResource SubtleSurfaceBrush}"
+                                        BorderBrush="{DynamicResource CardBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="9"
+                                        Padding="9,4"
+                                        Margin="0,0,8,0">
+                                    <TextBlock x:Name="ScheduleMasterStateText"
+                                               Text="已启用"
+                                               FontSize="11"
+                                               FontWeight="SemiBold"
+                                               VerticalAlignment="Center">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding DataContext.ScheduleMasterEnabled, RelativeSource={RelativeSource AncestorType={x:Type Window}}}" Value="True">
+                                                        <Setter Property="Foreground" Value="#34D399" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Border>
+                                <CheckBox x:Name="ScheduleMasterToggle"
+                                          Style="{StaticResource FluentToggleStyle}"
+                                          Content="启用时间表"
+                                          Checked="ScheduleMaster_Changed"
+                                          Unchecked="ScheduleMaster_Changed"
+                                          Margin="0,0,8,0" />
                                 <Button x:Name="ScheduleApplyNowButton"
+                                        Style="{StaticResource SmallSubtleButtonStyle}"
                                         Content="重新下发当前时段"
-                                        Margin="0,0,6,0"
                                         Click="ScheduleApplyNow_Click"
                                         IsEnabled="False"
                                         ToolTipService.ShowOnDisabled="True"
                                         ToolTip="只在时间表接管中可用：把当前时段的目标和智能开关重新下发给设备" />
-                                <Button Style="{StaticResource SmallSubtleButtonStyle}"
-                                        Content="+ 添加时段"
-                                        Click="AddScheduleButton_Click"
-                                        ToolTip="{Binding ScheduleAddToolTip}" />
                             </StackPanel>
                         </Grid>
 
                         <Border Grid.Row="1" Style="{StaticResource FluentCardStyle}" Padding="14,10" Margin="0,0,0,10">
                             <StackPanel>
+                                <TextBlock x:Name="ScheduleSummaryText"
+                                           Text="总开关：已启用 · 启用 0 条（有效 0 / 部分 0 / 完全被覆盖 0 / 未生效 0）· 停用 0 条 · 目标已删除 0 条 · 未选星期 0 条"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           TextWrapping="Wrap" />
                                 <TextBlock x:Name="ScheduleActiveText"
-                                           Text="当前时段：无（保持现有模式）"
+                                           Text="当前时段：无（保持现有基础） · 运行态：无生效时段"
                                            FontSize="12"
                                            Foreground="{DynamicResource TextPrimaryBrush}"
-                                           TextWrapping="Wrap" />
+                                           TextWrapping="Wrap"
+                                           Margin="0,5,0,0" />
                                 <TextBlock x:Name="ScheduleNextText"
                                            Text="下一条生效：没有启用的时段"
                                            FontSize="11.5"
@@ -1774,136 +1878,270 @@
 
                         <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel">
                             <StackPanel Margin="0,0,6,0">
+                                <!-- 最终执行计划：按时段列表优先级合并后的结果；总开关关闭时保留预览并标注不执行 -->
+                                <Border Style="{StaticResource FluentCardStyle}" Padding="12,10" Margin="0,0,0,10">
+                                    <StackPanel>
+                                        <Grid Margin="2,0,2,7">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="最终执行计划"
+                                                       FontSize="12.5"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       VerticalAlignment="Center" />
+                                            <TextBlock x:Name="SchedulePlanMasterOffText"
+                                                       Grid.Column="1"
+                                                       Text="总开关已关闭，不执行（仅预览）"
+                                                       FontSize="10.5"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="#F59E0B"
+                                                       VerticalAlignment="Center"
+                                                       Visibility="Collapsed" />
+                                        </Grid>
+                                        <ItemsControl ItemsSource="{Binding SchedulePlanRows}" Margin="2,0,2,0">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <TextBlock Text="{Binding}"
+                                                               FontSize="11"
+                                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                                               TextWrapping="Wrap"
+                                                               Margin="0,1" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <TextBlock x:Name="SchedulePlanEmptyText"
+                                                   Text="没有参与计划的时间段（检查启用、目标和星期）"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource TextMutedBrush}"
+                                                   TextWrapping="Wrap"
+                                                   Margin="2,2,2,0"
+                                                   Visibility="Collapsed" />
+                                        <TextBlock x:Name="SchedulePlanConflictText"
+                                                   Text="无冲突"
+                                                   FontSize="10.5"
+                                                   Foreground="{DynamicResource TextMutedBrush}"
+                                                   TextWrapping="Wrap"
+                                                   Margin="2,7,2,0" />
+                                    </StackPanel>
+                                </Border>
+
                                 <Border Style="{StaticResource FluentCardStyle}" Padding="12,10">
                                     <StackPanel>
                                         <Grid Margin="2,0,2,7">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="36" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="时段列表（上 = 优先级高，重叠时上面的赢）"
+                                                       FontSize="12.5"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       VerticalAlignment="Center" />
+                                            <Button Grid.Column="1"
+                                                    Style="{StaticResource CurveRowButton}"
+                                                    Content="+ 时间段"
+                                                    Click="AddScheduleButton_Click"
+                                                    ToolTip="{Binding ScheduleAddToolTip}" />
+                                        </Grid>
+
+                                        <Grid Margin="2,0,2,7">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="4" />
+                                                <ColumnDefinition Width="14" />
+                                                <ColumnDefinition Width="44" />
                                                 <ColumnDefinition Width="192" />
                                                 <ColumnDefinition Width="72" />
                                                 <ColumnDefinition Width="10" />
                                                 <ColumnDefinition Width="72" />
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="46" />
-                                                <ColumnDefinition Width="92" />
-                                                <ColumnDefinition Width="60" />
+                                                <ColumnDefinition Width="30" />
+                                                <ColumnDefinition Width="28" />
                                             </Grid.ColumnDefinitions>
-                                            <TextBlock Text="启用" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
-                                            <TextBlock Grid.Column="1" Text="星期（一 二 三 四 五 六 日）" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
-                                            <TextBlock Grid.Column="2" Text="开始" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
-                                            <TextBlock Grid.Column="4" Text="结束" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
-                                            <TextBlock Grid.Column="5" Text="目标（槽位 / 挡位）" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="6,0" />
-                                            <TextBlock Grid.Column="6" Text="智能" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" ToolTip="该时段是否开智能，用的是它自己的配置；正被接管时点这一行的开关等于点模式行的 AUTO" />
-                                            <TextBlock Grid.Column="7" Text="状态" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
-                                            <TextBlock Grid.Column="8" Text="操作" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="2" Text="启用" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="3" Text="星期（一 二 三 四 五 六 日）" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="4" Text="开始" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="6" Text="结束" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="7" Text="目标（槽位 / 挡位）" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="6,0" />
+                                            <TextBlock Grid.Column="8" Text="智能" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" ToolTip="该时段是否开智能，用的是它自己的配置；正被接管时点这一行的开关等于点模式行的 AUTO" />
                                         </Grid>
 
-                                        <ItemsControl ItemsSource="{Binding Schedules}">
+                                        <ItemsControl x:Name="ScheduleItemsControl"
+                                                      ItemsSource="{Binding Schedules}"
+                                                      PreviewMouseLeftButtonDown="ScheduleItemsControl_PreviewMouseLeftButtonDown"
+                                                      PreviewMouseMove="ScheduleItemsControl_PreviewMouseMove"
+                                                      PreviewMouseLeftButtonUp="ScheduleItemsControl_PreviewMouseLeftButtonUp"
+                                                      LostMouseCapture="ScheduleItemsControl_LostMouseCapture">
                                             <ItemsControl.ItemTemplate>
                                                 <DataTemplate>
-                                                    <Border Background="{DynamicResource SubtleSurfaceBrush}"
-                                                            BorderBrush="{DynamicResource CardBorderBrush}"
-                                                            BorderThickness="1"
-                                                            CornerRadius="7"
-                                                            Padding="6,5"
-                                                            Margin="0,0,0,5">
-                                                        <Grid>
-                                                            <Grid.ColumnDefinitions>
-                                                                <ColumnDefinition Width="36" />
-                                                                <ColumnDefinition Width="192" />
-                                                                <ColumnDefinition Width="72" />
-                                                                <ColumnDefinition Width="10" />
-                                                                <ColumnDefinition Width="72" />
-                                                                <ColumnDefinition Width="*" />
-                                                                <ColumnDefinition Width="46" />
-                                                                <ColumnDefinition Width="92" />
-                                                                <ColumnDefinition Width="60" />
-                                                            </Grid.ColumnDefinitions>
+                                                    <Grid Margin="0,0,0,5">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
 
-                                                            <CheckBox Style="{StaticResource FluentToggleStyle}"
-                                                                      IsChecked="{Binding Enabled, Mode=TwoWay}"
-                                                                      Click="ScheduleField_Changed"
-                                                                      VerticalAlignment="Center"
-                                                                      ToolTip="启用/停用该时段" />
+                                                        <Border Background="{DynamicResource SubtleSurfaceBrush}"
+                                                                BorderBrush="{DynamicResource CardBorderBrush}"
+                                                                BorderThickness="1"
+                                                                CornerRadius="7"
+                                                                Padding="4,5,6,5">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="4" />
+                                                                    <ColumnDefinition Width="14" />
+                                                                    <ColumnDefinition Width="44" />
+                                                                    <ColumnDefinition Width="192" />
+                                                                    <ColumnDefinition Width="72" />
+                                                                    <ColumnDefinition Width="10" />
+                                                                    <ColumnDefinition Width="72" />
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="46" />
+                                                                    <ColumnDefinition Width="30" />
+                                                                    <ColumnDefinition Width="28" />
+                                                                </Grid.ColumnDefinitions>
 
-                                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                                <CheckBox Style="{StaticResource DayChipStyle}" Content="一" IsChecked="{Binding Mon, Mode=TwoWay}" Click="ScheduleField_Changed" />
-                                                                <CheckBox Style="{StaticResource DayChipStyle}" Content="二" IsChecked="{Binding Tue, Mode=TwoWay}" Click="ScheduleField_Changed" />
-                                                                <CheckBox Style="{StaticResource DayChipStyle}" Content="三" IsChecked="{Binding Wed, Mode=TwoWay}" Click="ScheduleField_Changed" />
-                                                                <CheckBox Style="{StaticResource DayChipStyle}" Content="四" IsChecked="{Binding Thu, Mode=TwoWay}" Click="ScheduleField_Changed" />
-                                                                <CheckBox Style="{StaticResource DayChipStyle}" Content="五" IsChecked="{Binding Fri, Mode=TwoWay}" Click="ScheduleField_Changed" />
-                                                                <CheckBox Style="{StaticResource DayChipStyle}" Content="六" IsChecked="{Binding Sat, Mode=TwoWay}" Click="ScheduleField_Changed" />
-                                                                <CheckBox Style="{StaticResource DayChipStyle}" Content="日" IsChecked="{Binding Sun, Mode=TwoWay}" Click="ScheduleField_Changed" />
-                                                            </StackPanel>
+                                                                <!-- 当前时段只加左侧 3px 竖条：绿 = 正在接管，琥珀 = 当前但未执行 -->
+                                                                <Border x:Name="RowAccentBar"
+                                                                        Grid.Column="0"
+                                                                        Width="3"
+                                                                        HorizontalAlignment="Left"
+                                                                        VerticalAlignment="Stretch"
+                                                                        CornerRadius="1.5"
+                                                                        Background="#34D399"
+                                                                        Visibility="Collapsed" />
 
-                                                            <TextBox Grid.Column="2"
-                                                                     Style="{StaticResource ScheduleCellBox}"
-                                                                     Text="{Binding StartText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                                     Tag="Start"
-                                                                     LostFocus="ScheduleTimeBox_LostFocus"
-                                                                     PreviewKeyDown="ScheduleTimeBox_PreviewKeyDown"
-                                                                     ToolTip="HH:mm，例如 08:30" />
+                                                                <!-- 计划状态点：绿 = 完全应用，橙 = 部分被覆盖，红 = 完全被覆盖，灰 = 不参与 -->
+                                                                <Border x:Name="PlanDot"
+                                                                        Grid.Column="1"
+                                                                        Width="8"
+                                                                        Height="8"
+                                                                        CornerRadius="4"
+                                                                        Background="{DynamicResource TextMutedBrush}"
+                                                                        HorizontalAlignment="Center"
+                                                                        VerticalAlignment="Center"
+                                                                        ToolTip="{Binding PlanStatusText}" />
 
-                                                            <TextBox Grid.Column="4"
-                                                                     Style="{StaticResource ScheduleCellBox}"
-                                                                     Text="{Binding EndText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                                     Tag="End"
-                                                                     LostFocus="ScheduleTimeBox_LostFocus"
-                                                                     PreviewKeyDown="ScheduleTimeBox_PreviewKeyDown"
-                                                                     ToolTip="HH:mm；结束早于开始表示跨午夜" />
+                                                                <CheckBox Grid.Column="2"
+                                                                          Style="{StaticResource FluentToggleStyle}"
+                                                                          IsChecked="{Binding Enabled, Mode=TwoWay}"
+                                                                          Click="ScheduleField_Changed"
+                                                                          IsEnabled="{Binding DataContext.ScheduleMasterEnabled, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                                          VerticalAlignment="Center"
+                                                                          ToolTip="启用/停用该时段；时间表总开关关闭时只读" />
 
-                                                            <ComboBox Grid.Column="5"
-                                                                      Style="{StaticResource FluentComboBoxStyle}"
-                                                                      Height="26"
-                                                                      FontSize="11"
-                                                                      Margin="6,0"
-                                                                      SelectedValuePath="Key"
-                                                                      SelectedValue="{Binding TargetDisplayKey, Mode=OneWay}"
-                                                                      ItemsSource="{Binding DataContext.ScheduleTargets, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
-                                                                      SelectionChanged="ScheduleTarget_SelectionChanged"
-                                                                      ToolTip="{Binding TargetText}">
-                                                                <ComboBox.ItemTemplate>
-                                                                    <DataTemplate>
-                                                                        <TextBlock Text="{Binding Display}"
-                                                                                   FontSize="11"
-                                                                                   TextTrimming="CharacterEllipsis" />
-                                                                    </DataTemplate>
-                                                                </ComboBox.ItemTemplate>
-                                                            </ComboBox>
+                                                                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                                                                    <CheckBox Style="{StaticResource DayChipStyle}" Content="一" IsChecked="{Binding Mon, Mode=TwoWay}" Click="ScheduleField_Changed" />
+                                                                    <CheckBox Style="{StaticResource DayChipStyle}" Content="二" IsChecked="{Binding Tue, Mode=TwoWay}" Click="ScheduleField_Changed" />
+                                                                    <CheckBox Style="{StaticResource DayChipStyle}" Content="三" IsChecked="{Binding Wed, Mode=TwoWay}" Click="ScheduleField_Changed" />
+                                                                    <CheckBox Style="{StaticResource DayChipStyle}" Content="四" IsChecked="{Binding Thu, Mode=TwoWay}" Click="ScheduleField_Changed" />
+                                                                    <CheckBox Style="{StaticResource DayChipStyle}" Content="五" IsChecked="{Binding Fri, Mode=TwoWay}" Click="ScheduleField_Changed" />
+                                                                    <CheckBox Style="{StaticResource DayChipStyle}" Content="六" IsChecked="{Binding Sat, Mode=TwoWay}" Click="ScheduleField_Changed" />
+                                                                    <CheckBox Style="{StaticResource DayChipStyle}" Content="日" IsChecked="{Binding Sun, Mode=TwoWay}" Click="ScheduleField_Changed" />
+                                                                </StackPanel>
 
-                                                            <CheckBox Grid.Column="6"
-                                                                      Style="{StaticResource FluentToggleStyle}"
-                                                                      IsChecked="{Binding SmartEnabled, Mode=TwoWay}"
-                                                                      Click="ScheduleSmart_Changed"
-                                                                      VerticalAlignment="Center"
-                                                                      ToolTip="该时段是否开智能；正被接管时点它等于点模式行的 AUTO" />
+                                                                <TextBox Grid.Column="4"
+                                                                         Style="{StaticResource ScheduleCellBox}"
+                                                                         Text="{Binding StartText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                         Tag="Start"
+                                                                         LostFocus="ScheduleTimeBox_LostFocus"
+                                                                         PreviewKeyDown="ScheduleTimeBox_PreviewKeyDown"
+                                                                         ToolTip="HH:mm，例如 08:30" />
 
-                                                            <TextBlock Grid.Column="7"
-                                                                       Text="{Binding StatusText}"
-                                                                       FontSize="10.5"
-                                                                       Foreground="{DynamicResource TextSecondaryBrush}"
-                                                                       VerticalAlignment="Center"
-                                                                       TextWrapping="Wrap" />
+                                                                <TextBox Grid.Column="6"
+                                                                         Style="{StaticResource ScheduleCellBox}"
+                                                                         Text="{Binding EndText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                         Tag="End"
+                                                                         LostFocus="ScheduleTimeBox_LostFocus"
+                                                                         PreviewKeyDown="ScheduleTimeBox_PreviewKeyDown"
+                                                                         ToolTip="HH:mm；结束早于开始表示跨午夜" />
 
-                                                            <StackPanel Grid.Column="8" Orientation="Horizontal" VerticalAlignment="Center">
-                                                                <Button Style="{StaticResource ScheduleCellButton}"
+                                                                <ComboBox Grid.Column="7"
+                                                                          Style="{StaticResource FluentComboBoxStyle}"
+                                                                          Height="26"
+                                                                          FontSize="11"
+                                                                          Margin="6,0"
+                                                                          SelectedValuePath="Key"
+                                                                          SelectedValue="{Binding TargetDisplayKey, Mode=OneWay}"
+                                                                          ItemsSource="{Binding DataContext.ScheduleTargets, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                                          SelectionChanged="ScheduleTarget_SelectionChanged"
+                                                                          ToolTip="{Binding TargetText}">
+                                                                    <ComboBox.ItemTemplate>
+                                                                        <DataTemplate>
+                                                                            <TextBlock Text="{Binding Display}"
+                                                                                       FontSize="11"
+                                                                                       TextTrimming="CharacterEllipsis" />
+                                                                        </DataTemplate>
+                                                                    </ComboBox.ItemTemplate>
+                                                                </ComboBox>
+
+                                                                <CheckBox Grid.Column="8"
+                                                                          Style="{StaticResource FluentToggleStyle}"
+                                                                          IsChecked="{Binding SmartEnabled, Mode=TwoWay}"
+                                                                          Click="ScheduleSmart_Changed"
+                                                                          VerticalAlignment="Center"
+                                                                          ToolTip="该时段是否开智能；正被接管时点它等于点模式行的 AUTO" />
+
+                                                                <Button Grid.Column="9"
+                                                                        Style="{StaticResource ScheduleCellButton}"
                                                                         Content="⧉"
-                                                                        Margin="0,0,4,0"
+                                                                        Margin="0,0,2,0"
                                                                         Click="ScheduleCopyButton_Click"
-                                                                        ToolTip="复制该时段" />
-                                                                <Button Style="{StaticResource ScheduleCellButton}"
-                                                                        Content="−"
-                                                                        Click="ScheduleDeleteButton_Click"
-                                                                        ToolTip="删除该时段" />
-                                                            </StackPanel>
-                                                        </Grid>
-                                                    </Border>
+                                                                        ToolTip="复制该时段（插入到本行正下方）" />
+
+                                                                <Border Grid.Column="10"
+                                                                        Width="26"
+                                                                        Height="26"
+                                                                        Background="Transparent"
+                                                                        Cursor="SizeAll"
+                                                                        Tag="ScheduleDragHandle"
+                                                                        ToolTip="拖动调整优先级（列表从上到下优先级从高到低，松手后刷新计划）">
+                                                                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                                                                        <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
+                                                                        <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
+                                                                        <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
+                                                                    </StackPanel>
+                                                                </Border>
+                                                            </Grid>
+                                                        </Border>
+
+                                                        <!-- 删除在卡片外：默认淡灰 −，第一次点变红色 ×，第二次点才删除 -->
+                                                        <Button Grid.Column="1"
+                                                                Style="{StaticResource ScheduleRowDeleteButton}"
+                                                                Content="{Binding DeleteLabel}"
+                                                                Tag="ScheduleDelete"
+                                                                Click="ScheduleDeleteButton_Click"
+                                                                Margin="4,0,0,0"
+                                                                VerticalAlignment="Center"
+                                                                ToolTip="删除该时段（第一次点显示 ×，再点一次确认）" />
+                                                    </Grid>
+
+                                                    <DataTemplate.Triggers>
+                                                        <DataTrigger Binding="{Binding PlanDotColorKey}" Value="Green">
+                                                            <Setter TargetName="PlanDot" Property="Background" Value="#34D399" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding PlanDotColorKey}" Value="Orange">
+                                                            <Setter TargetName="PlanDot" Property="Background" Value="#F59E0B" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding PlanDotColorKey}" Value="Red">
+                                                            <Setter TargetName="PlanDot" Property="Background" Value="{DynamicResource DangerBrush}" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding RowAccentKey}" Value="Green">
+                                                            <Setter TargetName="RowAccentBar" Property="Visibility" Value="Visible" />
+                                                            <Setter TargetName="RowAccentBar" Property="Background" Value="#34D399" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding RowAccentKey}" Value="Amber">
+                                                            <Setter TargetName="RowAccentBar" Property="Visibility" Value="Visible" />
+                                                            <Setter TargetName="RowAccentBar" Property="Background" Value="#F59E0B" />
+                                                        </DataTrigger>
+                                                    </DataTemplate.Triggers>
                                                 </DataTemplate>
                                             </ItemsControl.ItemTemplate>
                                         </ItemsControl>
 
                                         <TextBlock x:Name="ScheduleEmptyText"
-                                                   Text="还没有时段。点右上角“+ 添加时段”创建一条（默认工作日 08:00–18:00，目标为第一个槽位）。"
+                                                   Text="还没有时段。点右上角“+ 时间段”创建一条（默认工作日 08:00–18:00，目标为第一个槽位，排在列表末尾）。"
                                                    FontSize="11.5"
                                                    Foreground="{DynamicResource TextMutedBrush}"
                                                    TextAlignment="Center"

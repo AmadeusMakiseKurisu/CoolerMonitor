@@ -82,6 +82,10 @@ public partial class MainWindow : Window
     private CurveProfile? _curveDeleteTarget;
     private bool _curveRenameActive;
 
+    // 行删除的两步确认（槽位 / 挡位 / 时间表共用同一套交互：无超时，点页面其它位置复位）
+    private SlotRowViewModel? _slotDeleteTarget;
+    private GearProfile? _gearDeleteTarget;
+
     // 槽位拖动排序
     private SlotRowViewModel? _dragSlotRow;
     private Point _slotDragStartPoint;
@@ -128,6 +132,8 @@ public partial class MainWindow : Window
     private bool _preScheduleSmart;                                   // 接管前的智能开关，退出时按它恢复
     private DateTime _scheduleExitInFlightUntil = DateTime.MinValue;  // 电脑已发退出命令、等设备回显的窗口
     private readonly HashSet<string> _scheduleYieldKeys = [];         // 本窗口已让出的时段（时段 Id + 窗口开始时间）
+    private ScheduleEntry? _scheduleDeleteTarget;                     // 时间表行“两步删除”已确认的那一条
+    private string _schedulePlanSignature = string.Empty;             // 当前显示的计划数据签名（计划 + 目标名称）
     private bool _deviceSessionReconciled = true;                     // 连上后收到首帧 #STATE 时对账
     private int _controlCommandsInFlight;                             // 在途的电脑控制命令条数
     private DateTime _lastControlCommandAt = DateTime.MinValue;       // 最近一条控制命令发出的时间
@@ -137,6 +143,16 @@ public partial class MainWindow : Window
     private GearResync? _pendingGearResync;                         // 挡位列表变动后欠设备的一次 #BASE（E8），接管中或没连上时先记着
     private int _gearResyncAttempts;                                // 这一次补发已经试了几次
     private bool _gearResyncInFlight;                               // 正在发，避免每帧状态到来时重复发
+
+    // 时间表拖动排序（列表从上到下 = 优先级从高到低；松手才刷新计划/点/冲突）
+    private ScheduleEntry? _dragSchedule;
+    private Point _scheduleDragStartPoint;
+    private Point _scheduleDragGrabOffset;
+    private bool _scheduleDragActive;
+    private List<ScheduleEntry>? _scheduleDragOriginalOrder;
+    private RowDragAdorner? _scheduleDragAdorner;
+    private AdornerLayer? _scheduleDragLayer;
+    private FrameworkElement? _scheduleDragRowElement;
     private int _deviceSmartOffFrames;                              // 设备连续上报 smart=0 的帧数：电脑超时离线被设备结束智能后补发 #SMART 1 用
     private bool _deviceSmartResendTried;                           // 这一轮已经补发过一次 #SMART 1，不再反复补发
     private bool _deviceSmartResendWarned;                          // 补发后设备仍报 smart=0 的警告只记一条
@@ -187,15 +203,37 @@ public partial class MainWindow : Window
     private static readonly int[] NoiseStepDuties = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 
     // 设备端操作的识别与通知
-    /// <summary>「当前没有生效中的时段」在两处提示，用同一个合并键；其余提示的合并键写在调用处。</summary>
+    /// <summary>「当前没有生效中的时段」在两处提示，用同一个语义键；浮窗已不合并，键只表达同一类提示。</summary>
     private const string NoPeriodNoticeKey = "no-period";
     private const string ReconcileSource = "连接对账";
     /// <summary>退出命令发出后给设备回显留的窗口：超过它仍未收到 sched=0 就不再算在途。</summary>
     private static readonly TimeSpan ScheduleExitEchoWindow = TimeSpan.FromSeconds(3);
     /// <summary>电脑刚发过会改基础、接管或校准的指令：这段时间里设备的状态变化不算设备端操作。</summary>
     private static readonly TimeSpan ControlCommandEchoWindow = TimeSpan.FromMilliseconds(1500);
+    /// <summary>固件把电脑静默满 20 秒算作离线（OFFLINE_MS = 20000）：这时它会自己清掉时间表接管。</summary>
+    private static readonly TimeSpan DeviceOfflineAfter = TimeSpan.FromSeconds(20);
     /// <summary>设备连续上报 smart=0 达到这个帧数才补发 #SMART 1：单帧可能是离线结束瞬间的回显，两帧才算稳定。</summary>
     private const int DeviceSmartResendFrames = 2;
+
+    /// <summary>
+    /// 时间表总开关（绑定用）：关闭时行里的启用开关置灰但保留勾选。
+    /// 值同 <see cref="CurveLibrary.ScheduleMasterEnabled"/>，持久化在 profiles.json。
+    /// </summary>
+    public static readonly DependencyProperty ScheduleMasterEnabledProperty =
+        DependencyProperty.Register(
+            nameof(ScheduleMasterEnabled),
+            typeof(bool),
+            typeof(MainWindow),
+            new PropertyMetadata(true));
+
+    public bool ScheduleMasterEnabled
+    {
+        get => (bool)GetValue(ScheduleMasterEnabledProperty);
+        set => SetValue(ScheduleMasterEnabledProperty, value);
+    }
+
+    /// <summary>“最终执行计划”卡片的显示行（按星期组合分组的最终区间）。</summary>
+    public ObservableCollection<string> SchedulePlanRows { get; } = [];
 
     // 模式行
     /// <summary>每段文字的最大宽度，超过省略，全名放在悬停提示里。</summary>
@@ -244,6 +282,14 @@ public partial class MainWindow : Window
         _exitOnClose = exitOnClose;
         _library = CurveLibraryStore.Load();
         _noiseProfile = NoiseCalibrationStore.Load();
+
+        // 时间表让出键随 config.json 持久化：启动时载入，保证同一窗口重启后仍不接管
+        foreach (string key in _settings.ScheduleYieldKeys)
+        {
+            _scheduleYieldKeys.Add(key);
+        }
+
+        ScheduleMasterEnabled = _library.ScheduleMasterEnabled;
 
         InitializeComponent();
         DataContext = this;
@@ -334,7 +380,12 @@ public partial class MainWindow : Window
 
         // 静默启动（--minimized / 开机自启）时窗口不会触发 Loaded；
         // 时间表必须在这里启动，否则这类用户的时间表永远不会执行。
-        _scheduleTimer.Start();
+        // 总开关关闭时只停评估，界面仍可在时间表页预览计划。
+        if (_library.ScheduleMasterEnabled)
+        {
+            _scheduleTimer.Start();
+        }
+
         _ = EvaluateScheduleAsync();
     }
 
@@ -1008,6 +1059,7 @@ public partial class MainWindow : Window
                 DutyValueText.Text = _actualDutyCycle is int lastActual ? $"实际 {lastActual}%" : "实际 --";
                 SetRpmDisplays(_actualDutyCycle, _actualRpm);
                 PwmText.Text = "--";
+                SmartPwmText.Text = "--";
                 SetBaseDutySliderValue(0);
                 _lastSmartSentDuty = null;
                 _lastSmartDecision = null;
@@ -1120,7 +1172,10 @@ public partial class MainWindow : Window
                 FrequencyTextBox.Text = state.FrequencyHz.ToString(CultureInfo.InvariantCulture);
             }
 
-            PwmText.Text = FormatFrequency(state.FrequencyHz);
+            // PWM 是设备全局设置，预设行和智能行显示同一个值
+            string pwmText = FormatFrequency(state.FrequencyHz);
+            PwmText.Text = pwmText;
+            SmartPwmText.Text = pwmText;
         }
         finally
         {
@@ -1170,6 +1225,13 @@ public partial class MainWindow : Window
             return;
         }
 
+        // 基础相对上一帧确实变了才算“设备按键改了基础”。提前算好：下面 sched 1→0 的分支要用它
+        // 把 20 秒边界上的真实按键和固件的离线清理区分开
+        bool baseChanged = last.IsManual != state.IsManual ||
+                           last.SlotNumber != state.SlotNumber ||
+                           last.ManualDuty != state.ManualDuty ||
+                           last.GearNumber != state.GearNumber;
+
         // 时间表接管被结束：电脑自己发的退出命令有在途窗口，不算设备端让出
         if (last.SchedOn && !state.SchedOn)
         {
@@ -1185,8 +1247,29 @@ public partial class MainWindow : Window
             }
             else if (IsScheduleTakeoverActive)
             {
-                YieldScheduleToDevice(state);
-                return;
+                // 固件 4.1.1：电脑静默满 20 秒后设备会自己清掉时间表接管（保持当时的实际输出）。
+                // 那不是设备端操作：src 只是“最近一次基础变化的来源”，可能残留为 'k'（用户之前按过键），
+                // 不能仅凭 src 判让出。用电脑自己最后一条下发的时间判断设备是否因此离线。
+                // 用帧的接收时间 state.UpdatedAt 而不是 DateTime.Now：UI 线程排队时，设备按键发生的那一帧
+                // 可能已经到达、却晚很久才处理；用处理时刻算静默时长会把真正的按键误判成离线。
+                // 但 src='k' 且基础相对上一帧确实变了（baseChanged）时，这一帧本身就是按键结果：
+                // 哪怕电脑静默 ≥20 秒也按设备按键让出，不能把 20 秒边界上的真实按键当成离线清理。
+                // 固件在 SCHED 下第一下风速键会把 man 改写成当前输出（自由手动基础也一样），
+                // 所以这类真实按键一定能在 baseChanged 上看到，不会退化成离线清理。
+                bool endedByDeviceOffline = _serialClient.LastSendTime is { } lastSent &&
+                                            state.UpdatedAt - lastSent >= DeviceOfflineAfter;
+                if (state.LastSource == 'k' && (baseChanged || !endedByDeviceOffline))
+                {
+                    // 真正的设备按键（改基础并结束接管）：记本时段已让出并持久化
+                    YieldScheduleToDevice(state);
+                    return;
+                }
+
+                // 暂停、无温度导致心跳关闭、电脑自身卡顿等引起的 sched 1→0：只清电脑侧接管标记，
+                // 不写让出键、不改 config.json、不提示“设备端操作”。时段仍然有效，设备重新联系上后再次下发
+                AppendLog(LogLevel.Info, "设备离线结束时间表接管，不是让出：本时段仍然有效，设备重新联系上后会再次下发");
+                _pendingScheduleEntry = null;
+                ClearScheduleTakeoverState();
             }
             else
             {
@@ -1195,10 +1278,6 @@ public partial class MainWindow : Window
             }
         }
 
-        bool baseChanged = last.IsManual != state.IsManual ||
-                           last.SlotNumber != state.SlotNumber ||
-                           last.ManualDuty != state.ManualDuty ||
-                           last.GearNumber != state.GearNumber;
         if (!baseChanged || state.LastSource != 'k' || ControlCommandEchoPending)
         {
             return;
@@ -1222,7 +1301,7 @@ public partial class MainWindow : Window
                 $"设备按键：时间表接管被结束（{occurrence.Entry.WindowText}），基础切换到{DescribeBase(state)}，本时段不再接管");
         }
 
-        YieldActivePeriods(DateTime.Now);
+        YieldCurrentOccurrence();
         ClearScheduleTakeoverState();
         ShowNotice("已退出时间表模式：设备端操作，本时段不再接管，下一时段照常执行", ToastTone.Warning, "sched-yield", deviceOrigin: true, writeLog: false, source: "设备端");
 
@@ -1974,7 +2053,12 @@ public partial class MainWindow : Window
                 else if (string.Equals(toggle.Tag as string, ModeTagSched, StringComparison.Ordinal))
                 {
                     toggle.IsChecked = takeover;
-                    SetSegmentToolTip(toggle, takeover ? GetSchedTakeoverToolTip() : GetSchedIdleToolTip());
+                    // 总开关关闭时 SCHED 段置灰；置灰状态下也要能悬停看到原因
+                    toggle.IsEnabled = _library.ScheduleMasterEnabled;
+                    ToolTipService.SetShowOnDisabled(toggle, true);
+                    SetSegmentToolTip(toggle, _library.ScheduleMasterEnabled
+                        ? (takeover ? GetSchedTakeoverToolTip() : GetSchedIdleToolTip())
+                        : "时间表总开关已关闭，请到时间表页开启");
                 }
             }
         }
@@ -2002,10 +2086,16 @@ public partial class MainWindow : Window
             ? $"时间表接管中：{current.Entry.WindowText} → {ScheduleTarget.Describe(current.Entry.Target, _library)}。再点一下结束接管，本时段不再接管"
             : "时间表接管中：再点一下结束接管，本时段不再接管";
 
-    /// <summary>SCHED 没点亮时提示下一时段几点开始。</summary>
+    /// <summary>SCHED 没点亮时提示下一时段几点开始；总开关关闭时说明不能接管。</summary>
     private string GetSchedIdleToolTip()
     {
-        ScheduleOccurrence? next = ScheduleService.GetNext(_library.Schedules, DateTime.Now);
+        if (!_library.ScheduleMasterEnabled)
+        {
+            return "时间表总开关已关闭，请到时间表页开启";
+        }
+
+        SchedulePlanResult plan = SchedulePlan.Build(_library.Schedules, masterEnabled: true);
+        ScheduleOccurrence? next = plan.GetNext(DateTime.Now, yieldedKeys: _scheduleYieldKeys);
         return next is null
             ? "交给时间表接管：当前没有启用的时段"
             : $"交给时间表接管：下一时段 {ScheduleService.FormatRelative(next.Start, DateTime.Now)} 开始（{next.Entry.WindowText}）";
@@ -2420,6 +2510,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (!_library.ScheduleMasterEnabled)
+        {
+            ShowNotice("时间表总开关已关闭，请到时间表页开启", ToastTone.Warning, "sched-master-off", source: "时间表");
+            return;
+        }
+
         if (IsScheduleTakeoverActive)
         {
             AppendLog(LogLevel.Info, $"{source}：结束时间表接管，本时段不再接管");
@@ -2443,7 +2539,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        _scheduleYieldKeys.Remove(ScheduleYieldKey(active));
+        RemoveScheduleYieldKey(ScheduleYieldKey(active));
         AppendLog(LogLevel.Info, $"{source}：交给时间表");
         await EnterScheduleTakeoverAsync(active, source);
         UpdateModeButtonsFromState();
@@ -2455,6 +2551,12 @@ public partial class MainWindow : Window
     /// </summary>
     private async Task<bool> EnterScheduleTakeoverAsync(ScheduleOccurrence occurrence, string source)
     {
+        // 总开关关闭：所有入口（定时评估、连接对账、暂停恢复、点 SCHED、槽位同步等）都不接管
+        if (!_library.ScheduleMasterEnabled)
+        {
+            return false;
+        }
+
         ScheduleEntry entry = occurrence.Entry;
         if (!TryBuildScheduleCommand(entry, out string command, out string description))
         {
@@ -2493,6 +2595,17 @@ public partial class MainWindow : Window
             return false;
         }
 
+        // await 期间总开关可能被关闭：那时 ScheduleMaster_Changed 已经跑完，它退出时
+        // _scheduleOccurrence 还是 null、设备也还没回报 sched=1，不会有人再退出。
+        // 这里必须把刚建立的接管退掉，否则设备会一直留在 SCHED。
+        if (!_library.ScheduleMasterEnabled)
+        {
+            _pendingScheduleEntry = null;
+            AppendLog(LogLevel.Info, $"{source}：时间表下发期间总开关被关闭，结束刚建立的时间表接管（不记让出）");
+            await ExitScheduleTakeoverAsync("时间表总开关关闭", yieldPeriod: false);
+            return false;
+        }
+
         if (newChain)
         {
             _scheduleChainActive = true;
@@ -2500,7 +2613,7 @@ public partial class MainWindow : Window
         }
 
         // 让出后再进来的情况：这一窗口重新算数
-        _scheduleYieldKeys.Remove(ScheduleYieldKey(occurrence));
+        RemoveScheduleYieldKey(ScheduleYieldKey(occurrence));
         _scheduleOccurrence = occurrence;
         _appliedScheduleKey = occurrence.Key;
         _pendingScheduleEntry = null;
@@ -2579,7 +2692,7 @@ public partial class MainWindow : Window
     {
         if (yieldPeriod)
         {
-            YieldActivePeriods(DateTime.Now);
+            YieldCurrentOccurrence();
         }
 
         bool restoreSmart = _preScheduleSmart && _scheduleOccurrence is not null;
@@ -2660,36 +2773,16 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 现在该由时间表接管的时段：启用、目标没被删、本窗口没让出（includeYielded 为真时已让出的也算）。
-    /// 重叠时与 ScheduleService.GetActive 一致，取最近开始的那条。
+    /// 现在该由时间表接管的时段：用最终执行计划（列表顺序 = 优先级，重叠时上面的赢）取当前生效项，
+    /// 让出键来自 config.json 持久化的记录（includeYielded 为真时已让出的也算，用于点 SCHED 恢复）。
     /// </summary>
     private ScheduleOccurrence? GetScheduleCandidate(DateTime now, bool includeYielded = false)
     {
-        ScheduleOccurrence? best = null;
-        foreach (ScheduleEntry entry in _library.Schedules)
-        {
-            if (!entry.Enabled ||
-                entry.TargetMissing ||
-                !entry.TryGetActiveWindow(now, out DateTime start, out DateTime end))
-            {
-                continue;
-            }
-
-            if (!includeYielded && _scheduleYieldKeys.Contains(ScheduleYieldKey(entry, start)))
-            {
-                continue;
-            }
-
-            if (best is null || start > best.Start)
-            {
-                best = new ScheduleOccurrence(entry, start, end);
-            }
-        }
-
-        return best;
+        SchedulePlanResult plan = SchedulePlan.Build(_library.Schedules, _library.ScheduleMasterEnabled);
+        return plan.GetActive(now, includeYielded ? null : _scheduleYieldKeys);
     }
 
-    /// <summary>让出标记按时段 Id 加窗口开始时间记（只在内存里，电脑重启后视为未让出）。</summary>
+    /// <summary>让出标记按时段 Id 加窗口开始时间记（持久化到 config.json，同一窗口重启后仍让出）。</summary>
     private static string ScheduleYieldKey(ScheduleEntry entry, DateTime windowStart) =>
         string.Create(CultureInfo.InvariantCulture, $"{entry.Id}|{windowStart:yyyyMMddHHmm}");
 
@@ -2697,24 +2790,63 @@ public partial class MainWindow : Window
         ScheduleYieldKey(occurrence.Entry, occurrence.Start);
 
     /// <summary>
-    /// 让出当前这个时间窗口：此刻生效的时段全部记上让出标记。
-    /// 重叠的时段一并记上，免得点 SCHED 或按键退出后，另一个重叠时段紧接着又接管；之后开始的时段照常。
+    /// 让出当前这个时间窗口。优先用电脑正在接管的时段 _scheduleOccurrence：设备按键或退出路径排队到
+    /// UI 线程时可能已经跨过时段边界，用 DateTime.Now 取 owner 会把让出键记到下一窗口（错窗口）。
+    /// 没有接管时才回退到最终计划此刻的 owner（唯一真正生效的条目）——重叠条目里只有 owner 在执行，
+    /// 被更高优先级覆盖的条目并没有接管，不能一并记成让出。
+    /// 让出键同时写入 config.json，同一窗口重启后仍不接管，下一窗口照常。
     /// </summary>
-    private void YieldActivePeriods(DateTime now)
+    private void YieldCurrentOccurrence()
     {
-        foreach (ScheduleEntry entry in _library.Schedules)
+        if (_scheduleOccurrence is { } occurrence)
         {
-            if (entry.Enabled && !entry.TargetMissing && entry.TryGetActiveWindow(now, out DateTime start, out _))
-            {
-                _scheduleYieldKeys.Add(ScheduleYieldKey(entry, start));
-            }
+            AddScheduleYieldKey(ScheduleYieldKey(occurrence));
+            return;
         }
+
+        SchedulePlanResult plan = SchedulePlan.Build(_library.Schedules, _library.ScheduleMasterEnabled);
+        if (plan.GetRawActive(DateTime.Now) is { } owner)
+        {
+            AddScheduleYieldKey(ScheduleYieldKey(owner));
+        }
+    }
+
+    /// <summary>记一个让出键并持久化到 config.json（列表内容变化时才写盘）。</summary>
+    private void AddScheduleYieldKey(string key)
+    {
+        if (_scheduleYieldKeys.Add(key))
+        {
+            PersistScheduleYieldKeys();
+        }
+    }
+
+    /// <summary>清掉一个让出键并持久化（点 SCHED 重新接管同一窗口时用）。</summary>
+    private void RemoveScheduleYieldKey(string key)
+    {
+        if (_scheduleYieldKeys.Remove(key))
+        {
+            PersistScheduleYieldKeys();
+        }
+    }
+
+    /// <summary>把内存里的让出键写回 config.json；落盘前统一做去重/过期清理。</summary>
+    private void PersistScheduleYieldKeys()
+    {
+        _settings.ScheduleYieldKeys = [.. _scheduleYieldKeys];
+        _settings.NormalizeScheduleYields();
+        _scheduleYieldKeys.Clear();
+        foreach (string key in _settings.ScheduleYieldKeys)
+        {
+            _scheduleYieldKeys.Add(key);
+        }
+
+        SettingsStore.Save(_settings);
     }
 
     /// <summary>
     /// 集中发通知：方案里凡写「提示」的地方都走这里，绿色 = 成功，琥珀 = 需要你知道，蓝色 = 告知。
     /// 日志照写；主界面开着就弹浮窗，最小化或收在托盘时不补播，只把设备端操作记成未读并让图标闪动（E20）。
-    /// mergeKey 相同的连续通知在浮窗里合并成一条（调速键连按）。
+    /// mergeKey 仅表达通知语义；v3.2.0 起浮窗不再合并，相同 key 或相同文案也各显示一条。
     /// source 是卡片顶部显示的来源文字（时间表、智能调节、设备端、系统等），具体值由各调用点按语义传入。
     /// </summary>
     private void ShowNotice(string text, ToastTone tone, string? mergeKey = null, bool deviceOrigin = false, bool writeLog = true, string source = "系统")
@@ -2814,9 +2946,23 @@ public partial class MainWindow : Window
 
     private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.Escape && _dragSlotRow is not null)
+        {
+            EndSlotDrag(false);
+            e.Handled = true;
+            return;
+        }
+
         if (e.Key == Key.Escape && _dragGear is not null)
         {
             EndGearDrag(false);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Escape && _dragSchedule is not null)
+        {
+            EndScheduleDrag(false);
             e.Handled = true;
             return;
         }
@@ -2831,12 +2977,47 @@ public partial class MainWindow : Window
     /// <summary>点通知面板外面关闭；点铃铛本身不算（它自己负责开关）。</summary>
     private void MainWindow_PreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
+        // 行删除的两步确认：点页面其它任何地方都复位（再点同一个删除按钮除外）
+        if (_scheduleDeleteTarget is not null || _slotDeleteTarget is not null || _gearDeleteTarget is not null)
+        {
+            Button? button = FindAncestorButton(e.OriginalSource as DependencyObject);
+            string? tag = button?.Tag as string;
+            bool sameDeleteButton =
+                (string.Equals(tag, "ScheduleDelete", StringComparison.Ordinal) &&
+                 ReferenceEquals(button?.DataContext, _scheduleDeleteTarget)) ||
+                (string.Equals(tag, "SlotDelete", StringComparison.Ordinal) &&
+                 ReferenceEquals(button?.DataContext, _slotDeleteTarget)) ||
+                (string.Equals(tag, "GearDelete", StringComparison.Ordinal) &&
+                 ReferenceEquals(button?.DataContext, _gearDeleteTarget));
+            if (!sameDeleteButton)
+            {
+                DisarmRowDeletes();
+            }
+        }
+
         if (!NotificationFlyout.IsOpen || NotificationFlyout.IsMouseOver || NotificationBell.IsMouseOver)
         {
             return;
         }
 
         NotificationFlyout.IsOpen = false;
+    }
+
+    private static Button? FindAncestorButton(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (source is Button button)
+            {
+                return button;
+            }
+
+            source = source is Visual
+                ? VisualTreeHelper.GetParent(source)
+                : LogicalTreeHelper.GetParent(source);
+        }
+
+        return null;
     }
 
     /// <summary>一个采样周期的秒数：引擎续算时第一拍的时间差。</summary>
@@ -3224,6 +3405,48 @@ public partial class MainWindow : Window
         CommitSlots("已添加槽位");
     }
 
+    /// <summary>
+    /// 槽位行“应用”：等于点模式行的槽位段（#MODE 序号），只切基础、不改智能开关。
+    /// 时间表接管中/校准中/设备未连接时拒绝，并说明原因。
+    /// </summary>
+    private async void SlotApplyButton_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not SlotRowViewModel row)
+        {
+            return;
+        }
+
+        int slotNumber = CurveSlots.IndexOf(row) + 1;
+        if (slotNumber <= 0)
+        {
+            return;
+        }
+
+        if (_noiseCalibrationRunning)
+        {
+            UpdateCurveStatus("噪音校准进行中，暂不能应用槽位");
+            return;
+        }
+
+        if (!_isEnhanced || _serialClient.State != ConnectionState.Connected || _deviceState is null)
+        {
+            UpdateCurveStatus($"设备未连接，无法应用槽位 {row.SlotName}");
+            return;
+        }
+
+        if (await SwitchToSlotAsync(slotNumber, "软件操作"))
+        {
+            UpdateCurveStatus($"已应用槽位 {slotNumber}（{row.SlotName}）→ #MODE {slotNumber}，智能开关保持");
+            UpdateCurveTempStatus();
+            return;
+        }
+
+        // 接管中被锁定时统一的切换入口已经弹过提示，这里只把页面状态写清楚
+        UpdateCurveStatus(IsScheduleTakeoverActive
+            ? "当前被时间表接管，点 SCHED 结束接管后再切换"
+            : $"应用槽位 {slotNumber}（{row.SlotName}）失败");
+    }
+
     private void DeleteSlotButton_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not SlotRowViewModel row)
@@ -3236,6 +3459,17 @@ public partial class MainWindow : Window
             UpdateCurveStatus($"至少保留 {NameRules.MinSlots} 个自动槽位");
             return;
         }
+
+        // 两步确认：第一次点只把 − 变成红色 ×；第二次点才真正删除。无超时，点页面其它位置复位。
+        if (!ReferenceEquals(_slotDeleteTarget, row))
+        {
+            DisarmRowDeletes();
+            _slotDeleteTarget = row;
+            row.DeleteArmed = true;
+            return;
+        }
+
+        DisarmRowDeletes();
 
         int removedIndex = CurveSlots.IndexOf(row);
         int? activeSlot = _deviceState is { IsManual: false, SlotNumber: >= 1 } &&
@@ -3404,6 +3638,70 @@ public partial class MainWindow : Window
         RenumberCurveSlots();
     }
 
+    // 拖动换位时其它行的平滑滑动：150–200ms、ease-out（WPF 动画用 RenderTransform，不影响布局）
+    private const double RowReorderAnimationMs = 170;
+
+    /// <summary>记录每行当前屏幕上的 Y（包含上一次动画尚未走完的位移），用于下一次换位时接着滑。</summary>
+    private static Dictionary<object, double> CaptureRowTops(ItemsControl control)
+    {
+        var tops = new Dictionary<object, double>();
+        for (int i = 0; i < control.Items.Count; i++)
+        {
+            object item = control.Items[i];
+            if (control.ItemContainerGenerator.ContainerFromItem(item) is FrameworkElement container)
+            {
+                tops[item] = container.TranslatePoint(new Point(0, 0), control).Y;
+            }
+        }
+
+        return tops;
+    }
+
+    /// <summary>
+    /// 列表已用 ObservableCollection.Move 实时换位后，让除拖动行以外的每一行从旧位置滑到新位置。
+    /// 拖动行本身不滑：它由浮层快照跟随鼠标，原位只留 35% 透明度的占位。
+    /// </summary>
+    private static void AnimateRowReorder(ItemsControl control, IReadOnlyDictionary<object, double> oldTops, object? draggedItem)
+    {
+        control.UpdateLayout();
+        foreach (KeyValuePair<object, double> pair in oldTops)
+        {
+            if (ReferenceEquals(pair.Key, draggedItem))
+            {
+                continue;
+            }
+
+            if (control.ItemContainerGenerator.ContainerFromItem(pair.Key) is not FrameworkElement container)
+            {
+                continue;
+            }
+
+            if (container.RenderTransform is not TranslateTransform transform)
+            {
+                transform = new TranslateTransform();
+                container.RenderTransform = transform;
+            }
+
+            // 先清掉上一段动画，按当前布局位置量出新行位置，再设置“旧视觉位置 - 新布局位置”的偏移并滑到 0。
+            transform.BeginAnimation(TranslateTransform.YProperty, null);
+            transform.Y = 0;
+            double newTop = container.TranslatePoint(new Point(0, 0), control).Y;
+            double offset = pair.Value - newTop;
+            if (Math.Abs(offset) < 0.5)
+            {
+                continue;
+            }
+
+            transform.Y = offset;
+            transform.BeginAnimation(
+                TranslateTransform.YProperty,
+                new DoubleAnimation(0, TimeSpan.FromMilliseconds(RowReorderAnimationMs))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                });
+        }
+    }
+
     private static FrameworkElement? FindDragHandle(object? source)
     {
         DependencyObject? current = source as DependencyObject;
@@ -3488,10 +3786,15 @@ public partial class MainWindow : Window
             position.Y - _slotDragGrabOffset.Y));
         int target = GetSlotDropIndex(position);
         int current = CurveSlots.IndexOf(_dragSlotRow);
-        if (target >= 0 && target != current)
+        // Move 是“先删后插”，target 是原列表里的落点下标；向下拖动时删掉当前行后，
+        // 目标行前移一位，插入下标要减 1 才和悬停行一致。
+        int insertIndex = target > current ? target - 1 : target;
+        if (insertIndex >= 0 && insertIndex != current)
         {
-            CurveSlots.Move(current, target);
+            Dictionary<object, double> tops = CaptureRowTops(CurveSlotListBox);
+            CurveSlots.Move(current, insertIndex);
             RenumberCurveSlots();
+            AnimateRowReorder(CurveSlotListBox, tops, _dragSlotRow);
             if (CurveSlotListBox.ItemContainerGenerator.ContainerFromItem(_dragSlotRow) is ListBoxItem item)
             {
                 item.Opacity = 0.35;
@@ -3563,7 +3866,7 @@ public partial class MainWindow : Window
             }
         }
 
-        return count - 1;
+        return count; // 指针在所有行以下：插到末尾（Move 的插入下标由调用方按先删后插换算）
     }
 
     private void EndSlotDrag(bool commit)
@@ -3597,7 +3900,9 @@ public partial class MainWindow : Window
         }
         else if (!commit && wasActive && _slotDragOriginalOrder is not null)
         {
+            Dictionary<object, double> tops = CaptureRowTops(CurveSlotListBox);
             RestoreSlotOrder(_slotDragOriginalOrder);
+            AnimateRowReorder(CurveSlotListBox, tops, null);
             FlushDeferredLibrarySave();
         }
 
@@ -3699,9 +4004,13 @@ public partial class MainWindow : Window
 
         int target = GetGearDropIndex(position);
         int current = _library.Gears.IndexOf(_dragGear);
-        if (target >= 0 && target != current)
+        // 同槽位拖动：Move 先删后插，向下拖动时插入下标要减 1。
+        int insertIndex = target > current ? target - 1 : target;
+        if (insertIndex >= 0 && insertIndex != current)
         {
-            _library.Gears.Move(current, target);
+            Dictionary<object, double> tops = CaptureRowTops(GearItemsControl);
+            _library.Gears.Move(current, insertIndex);
+            AnimateRowReorder(GearItemsControl, tops, _dragGear);
             if (GearItemsControl.ItemContainerGenerator.ContainerFromItem(_dragGear) is FrameworkElement item)
             {
                 item.Opacity = 0.35;
@@ -3771,7 +4080,7 @@ public partial class MainWindow : Window
             }
         }
 
-        return count - 1;
+        return count; // 指针在所有行以下：插到末尾（Move 的插入下标由调用方按先删后插换算）
     }
 
     private void EndGearDrag(bool commit)
@@ -3815,7 +4124,9 @@ public partial class MainWindow : Window
         }
         else if (!commit && wasActive && _gearDragOriginalOrder is not null)
         {
+            Dictionary<object, double> tops = CaptureRowTops(GearItemsControl);
             RestoreGearOrder(_gearDragOriginalOrder);
+            AnimateRowReorder(GearItemsControl, tops, null);
             FlushDeferredLibrarySave();
         }
 
@@ -3843,6 +4154,231 @@ public partial class MainWindow : Window
         {
             _library.Gears[i].No = i + 1;
         }
+    }
+
+    /// <summary>时间表行拖动：列表从左到右/从上到下就是优先级，实时换位，松手才保存并刷新计划/点/冲突。</summary>
+    private static FrameworkElement? FindScheduleDragHandle(object? source)
+    {
+        DependencyObject? current = source as DependencyObject;
+        while (current is not null)
+        {
+            if (current is FrameworkElement { Tag: "ScheduleDragHandle" } handle)
+            {
+                return handle;
+            }
+
+            if (current is ItemsControl)
+            {
+                break;
+            }
+
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return null;
+    }
+
+    private void ScheduleItemsControl_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_scheduleUiLoading || e.ChangedButton != MouseButton.Left)
+        {
+            return;
+        }
+
+        if (FindScheduleDragHandle(e.OriginalSource)?.DataContext is not ScheduleEntry entry)
+        {
+            return;
+        }
+
+        _dragSchedule = entry;
+        _scheduleDragStartPoint = e.GetPosition(ScheduleItemsControl);
+        if (ScheduleItemsControl.ItemContainerGenerator.ContainerFromItem(entry) is FrameworkElement container)
+        {
+            Point origin = container.TranslatePoint(new Point(0, 0), ScheduleItemsControl);
+            _scheduleDragGrabOffset = new Point(
+                _scheduleDragStartPoint.X - origin.X,
+                _scheduleDragStartPoint.Y - origin.Y);
+        }
+        else
+        {
+            _scheduleDragGrabOffset = new Point(24, 22);
+        }
+
+        _scheduleDragOriginalOrder = _library.Schedules.ToList();
+        _scheduleDragActive = false;
+        ScheduleItemsControl.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void ScheduleItemsControl_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (_dragSchedule is null)
+        {
+            return;
+        }
+
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            EndScheduleDrag(false);
+            return;
+        }
+
+        Point position = e.GetPosition(ScheduleItemsControl);
+        if (!_scheduleDragActive)
+        {
+            if (Math.Abs(position.X - _scheduleDragStartPoint.X) < 4 &&
+                Math.Abs(position.Y - _scheduleDragStartPoint.Y) < 4)
+            {
+                return;
+            }
+
+            BeginScheduleDrag();
+        }
+
+        _scheduleDragAdorner?.SetPosition(new Point(
+            position.X - _scheduleDragGrabOffset.X,
+            position.Y - _scheduleDragGrabOffset.Y));
+
+        int target = GetScheduleDropIndex(position);
+        int current = _library.Schedules.IndexOf(_dragSchedule);
+        // Move 先删后插：向下拖动时插入下标减 1，落点才等于用户悬停的那一行。
+        int insertIndex = target > current ? target - 1 : target;
+        if (insertIndex >= 0 && insertIndex != current)
+        {
+            // 拖动期间只做实时换位和滑动动效，不刷新计划/点/冲突提示——松手时才刷新。
+            Dictionary<object, double> tops = CaptureRowTops(ScheduleItemsControl);
+            _library.Schedules.Move(current, insertIndex);
+            AnimateRowReorder(ScheduleItemsControl, tops, _dragSchedule);
+            if (ScheduleItemsControl.ItemContainerGenerator.ContainerFromItem(_dragSchedule) is FrameworkElement item)
+            {
+                item.Opacity = 0.35;
+            }
+        }
+
+        e.Handled = true;
+    }
+
+    private void ScheduleItemsControl_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_dragSchedule is null)
+        {
+            return;
+        }
+
+        EndScheduleDrag(true);
+        e.Handled = true;
+    }
+
+    private void ScheduleItemsControl_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (_dragSchedule is not null)
+        {
+            EndScheduleDrag(false);
+        }
+    }
+
+    private void BeginScheduleDrag()
+    {
+        if (_dragSchedule is null)
+        {
+            return;
+        }
+
+        _scheduleDragActive = true;
+        _scheduleDragRowElement =
+            ScheduleItemsControl.ItemContainerGenerator.ContainerFromItem(_dragSchedule) as FrameworkElement;
+        _scheduleDragLayer = AdornerLayer.GetAdornerLayer(ScheduleItemsControl) ?? AdornerLayer.GetAdornerLayer(this);
+        if (_scheduleDragRowElement is null || _scheduleDragLayer is null)
+        {
+            return;
+        }
+
+        _scheduleDragAdorner = new RowDragAdorner(ScheduleItemsControl, _scheduleDragRowElement);
+        _scheduleDragLayer.Add(_scheduleDragAdorner);
+        _scheduleDragRowElement.Opacity = 0.35;
+    }
+
+    private int GetScheduleDropIndex(Point position)
+    {
+        int count = _library.Schedules.Count;
+        if (count == 0)
+        {
+            return -1;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            if (ScheduleItemsControl.ItemContainerGenerator.ContainerFromIndex(i) is FrameworkElement item)
+            {
+                Point top = item.TranslatePoint(new Point(0, 0), ScheduleItemsControl);
+                double middle = top.Y + item.ActualHeight / 2;
+                if (position.Y < middle)
+                {
+                    return i;
+                }
+            }
+        }
+
+        return count; // 指针在所有行以下：插到末尾（Move 的插入下标由调用方按先删后插换算）
+    }
+
+    private void RestoreScheduleOrder(IReadOnlyList<ScheduleEntry> order)
+    {
+        if (order.Count != _library.Schedules.Count)
+        {
+            return;
+        }
+
+        for (int i = 0; i < order.Count; i++)
+        {
+            int current = _library.Schedules.IndexOf(order[i]);
+            if (current >= 0 && current != i)
+            {
+                _library.Schedules.Move(current, i);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 结束时间表拖动：实时换位只在内存里；松手（commit=true）才保存并刷新最终计划/点/冲突提示，
+    /// Esc/失去捕获（commit=false）还原原顺序，不落盘。
+    /// </summary>
+    private void EndScheduleDrag(bool commit)
+    {
+        ScheduleEntry? entry = _dragSchedule;
+        _dragSchedule = null;
+        bool wasActive = _scheduleDragActive;
+        _scheduleDragActive = false;
+
+        if (_scheduleDragAdorner is not null && _scheduleDragLayer is not null)
+        {
+            _scheduleDragLayer.Remove(_scheduleDragAdorner);
+        }
+
+        _scheduleDragAdorner = null;
+        _scheduleDragLayer = null;
+
+        if (_scheduleDragRowElement is not null)
+        {
+            _scheduleDragRowElement.Opacity = 1.0;
+            _scheduleDragRowElement = null;
+        }
+
+        if (commit && wasActive && entry is not null && _scheduleDragOriginalOrder is not null)
+        {
+            SaveLibraryLight();
+            UpdateScheduleUi();
+            _ = EvaluateScheduleAsync();
+        }
+        else if (!commit && wasActive && _scheduleDragOriginalOrder is not null)
+        {
+            Dictionary<object, double> tops = CaptureRowTops(ScheduleItemsControl);
+            RestoreScheduleOrder(_scheduleDragOriginalOrder);
+            AnimateRowReorder(ScheduleItemsControl, tops, null);
+        }
+
+        _scheduleDragOriginalOrder = null;
+        ScheduleItemsControl.ReleaseMouseCapture();
     }
 
     /// <summary>挡位拖动排序后，时间表里目标是挡位的条目跟着改成新序号（目标已删除的条目不动）。</summary>
@@ -4307,6 +4843,17 @@ public partial class MainWindow : Window
             UpdateCurveStatus("至少保留 1 个挡位");
             return;
         }
+
+        // 两步确认：第一次点只把 − 变成红色 ×；第二次点才真正删除。无超时，点页面其它位置复位。
+        if (!ReferenceEquals(_gearDeleteTarget, gear))
+        {
+            DisarmRowDeletes();
+            _gearDeleteTarget = gear;
+            gear.DeleteArmed = true;
+            return;
+        }
+
+        DisarmRowDeletes();
 
         int removedIndex = _library.Gears.IndexOf(gear);
         // 要在改动挡位列表之前算：设备上报的 gear 还是旧序号
@@ -5907,7 +6454,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>拖动排序进行中：不把拖到一半（或已取消但还没恢复）的顺序写进 profiles.json。</summary>
-    private bool IsProfileDragActive => _gearDragActive || _slotDragActive;
+    private bool IsProfileDragActive => _gearDragActive || _slotDragActive || _scheduleDragActive;
 
     /// <summary>拖拽期间的轻量保存全部推迟，等提交/取消后统一落盘。</summary>
     private void SaveLibraryLight()
@@ -5956,6 +6503,8 @@ public partial class MainWindow : Window
     private void InitializeSchedulePage()
     {
         _scheduleUiLoading = true;
+        ScheduleMasterEnabled = _library.ScheduleMasterEnabled;
+        ScheduleMasterToggle.IsChecked = _library.ScheduleMasterEnabled;
         RebuildScheduleTargets();
         _scheduleUiLoading = false;
         UpdateScheduleUi();
@@ -6033,6 +6582,54 @@ public partial class MainWindow : Window
         return false;
     }
 
+    /// <summary>
+    /// 时间表总开关：关闭立即退出接管（不记让出）、停止评估、行开关只读、计划保留预览；
+    /// 打开时立即重新评估（在时段内且未让出就接管），不动已让出记录。
+    /// </summary>
+    private async void ScheduleMaster_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_scheduleUiLoading || ScheduleMasterToggle is null)
+        {
+            return;
+        }
+
+        bool enabled = ScheduleMasterToggle.IsChecked == true;
+        if (_library.ScheduleMasterEnabled == enabled)
+        {
+            return;
+        }
+
+        _library.ScheduleMasterEnabled = enabled;
+        ScheduleMasterEnabled = enabled;
+        ScheduleMasterStateText.Text = enabled ? "已启用" : "已关闭";
+        ScheduleApplyNowButton.IsEnabled = enabled && IsScheduleTakeoverActive;
+        SaveLibraryLight();
+
+        if (enabled)
+        {
+            _scheduleTimer.Start();
+            AppendLog(LogLevel.Info, "时间表总开关已打开，立即重新评估");
+            await EvaluateScheduleAsync();
+        }
+        else
+        {
+            _scheduleTimer.Stop();
+            _pendingScheduleEntry = null;
+            AppendLog(LogLevel.Info, "时间表总开关已关闭，停止评估并退出接管（不记让出）");
+
+            bool deviceStillInSched =
+                _serialClient.State == ConnectionState.Connected && _deviceState is { SchedOn: true };
+            if (IsScheduleTakeoverActive || deviceStillInSched)
+            {
+                await ExitScheduleTakeoverAsync("时间表总开关关闭", yieldPeriod: false);
+            }
+        }
+
+        UpdateModeButtonsFromState();
+        UpdateScheduleUi();
+        UpdateSmartUi();
+    }
+
     private void AddScheduleButton_Click(object sender, RoutedEventArgs e)
     {
         if (!EnsureScheduleCapacity())
@@ -6045,7 +6642,7 @@ public partial class MainWindow : Window
         SaveLibraryLight();
         UpdateScheduleUi();
         _ = EvaluateScheduleAsync();
-        AppendLog(LogLevel.Info, "已添加时间表时段（默认 08:00–18:00 工作日）");
+        AppendLog(LogLevel.Info, "已添加时间表时段（默认 08:00–18:00 工作日，排在列表末尾）");
     }
 
     private void ScheduleField_Changed(object sender, RoutedEventArgs e)
@@ -6170,12 +6767,27 @@ public partial class MainWindow : Window
             return;
         }
 
-        _library.Schedules.Add(entry.Clone());
+        // 复制插入原条目正下方（同优先级相邻，新增才放列表末尾）
+        int index = _library.Schedules.IndexOf(entry);
+        ScheduleEntry copy = entry.Clone();
+        if (index >= 0)
+        {
+            _library.Schedules.Insert(index + 1, copy);
+        }
+        else
+        {
+            _library.Schedules.Add(copy);
+        }
+
         SaveLibraryLight();
         UpdateScheduleUi();
         _ = EvaluateScheduleAsync();
     }
 
+    /// <summary>
+    /// 时间表行两步删除：第一次点 − 变成红色 ×，第二次点才删除；无超时，点页面其它位置复位。
+    /// 删除按钮在卡片外，所以这里只需要处理这一行。
+    /// </summary>
     private void ScheduleDeleteButton_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not ScheduleEntry entry)
@@ -6183,6 +6795,15 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (!ReferenceEquals(_scheduleDeleteTarget, entry))
+        {
+            DisarmScheduleDelete();
+            _scheduleDeleteTarget = entry;
+            entry.DeleteArmed = true;
+            return;
+        }
+
+        DisarmScheduleDelete();
         _library.Schedules.Remove(entry);
         if (ReferenceEquals(_pendingScheduleEntry, entry))
         {
@@ -6192,6 +6813,36 @@ public partial class MainWindow : Window
         SaveLibraryLight();
         UpdateScheduleUi();
         _ = EvaluateScheduleAsync();
+    }
+
+    private void DisarmScheduleDelete()
+    {
+        if (_scheduleDeleteTarget is not null)
+        {
+            _scheduleDeleteTarget.DeleteArmed = false;
+            _scheduleDeleteTarget = null;
+        }
+    }
+
+    /// <summary>
+    /// 复位所有行的两步删除（槽位/挡位/时间表共用）；点页面其它位置时调用。
+    /// 没有超时计时器，只有再点一次同一个删除按钮或点别处才会复位。
+    /// </summary>
+    private void DisarmRowDeletes()
+    {
+        DisarmScheduleDelete();
+
+        if (_slotDeleteTarget is not null)
+        {
+            _slotDeleteTarget.DeleteArmed = false;
+            _slotDeleteTarget = null;
+        }
+
+        if (_gearDeleteTarget is not null)
+        {
+            _gearDeleteTarget.DeleteArmed = false;
+            _gearDeleteTarget = null;
+        }
     }
 
     /// <summary>一次时间表评估的结果；供“重新下发当前时段”在按钮旁给出反馈。</summary>
@@ -6239,6 +6890,27 @@ public partial class MainWindow : Window
             return ScheduleApplyResult.Busy;
         }
 
+        // 拖动排序期间不评估：列表顺序仍是临时的，松手保存后统一刷新（避免接管目标跟着鼠标跳）
+        if (_scheduleDragActive)
+        {
+            return ScheduleApplyResult.Busy;
+        }
+
+        // 总开关关闭：不评估、不到点接管（界面保留计划预览）
+        if (!_library.ScheduleMasterEnabled)
+        {
+            UpdateScheduleUi();
+            return ScheduleApplyResult.NoActivePeriod;
+        }
+
+        // 暂停推送或最近一次采样没有温度时心跳是关的，设备满 20 秒会自己清掉时间表接管（固件 4.1.1）。
+        // 这时既不自动接管也不发 #SCHED，否则 10 秒评估会重新接管、设备再离线清掉，形成重入循环。
+        // 恢复推送后由 TogglePause 触发一次评估；重连接管仍由 ReconcileAfterReconnectAsync 负责。
+        if (_isPaused || !_lastSampleHadData)
+        {
+            return ScheduleApplyResult.Busy;
+        }
+
         _scheduleApplying = true;
         try
         {
@@ -6263,7 +6935,7 @@ public partial class MainWindow : Window
                 else if (!currentEntry.Entry.Enabled)
                 {
                     exitReason = "时间表时段被取消启用";
-                    _scheduleYieldKeys.Add(ScheduleYieldKey(currentEntry));
+                    AddScheduleYieldKey(ScheduleYieldKey(currentEntry));
                 }
                 else if (currentEntry.Entry.TargetMissing)
                 {
@@ -6325,9 +6997,15 @@ public partial class MainWindow : Window
                 return ScheduleApplyResult.DeviceNotReady;
             }
 
-            return await EnterScheduleTakeoverAsync(active, force ? "软件操作" : "时间表")
-                ? ScheduleApplyResult.Applied
-                : ScheduleApplyResult.Failed;
+            bool applied = await EnterScheduleTakeoverAsync(active, force ? "软件操作" : "时间表");
+            if (applied && !_library.ScheduleMasterEnabled)
+            {
+                // 下发期间总开关被关闭：立刻退出（不记让出），避免“关掉后又被评估拉回接管”
+                await ExitScheduleTakeoverAsync("时间表总开关关闭", yieldPeriod: false);
+                return ScheduleApplyResult.NoActivePeriod;
+            }
+
+            return applied ? ScheduleApplyResult.Applied : ScheduleApplyResult.Failed;
         }
         catch (Exception ex)
         {
@@ -6347,54 +7025,119 @@ public partial class MainWindow : Window
             return;
         }
 
-        // “重新下发当前时段”只在时间表接管中可用（E16）
-        ScheduleApplyNowButton.IsEnabled = IsScheduleTakeoverActive;
+        // 拖动排序期间保持原计划卡片不动，松手后再刷新（点/冲突提示同理）
+        if (_scheduleDragActive)
+        {
+            return;
+        }
 
+        // 运行时和界面共用同一套最终计划：列表顺序 = 优先级，让出键来自 config.json
+        SchedulePlanResult plan = SchedulePlan.Build(_library.Schedules, _library.ScheduleMasterEnabled);
+        bool master = _library.ScheduleMasterEnabled;
         DateTime now = DateTime.Now;
-        ScheduleOccurrence? active = ScheduleService.GetActive(_library.Schedules, now);
-        ScheduleOccurrence? next = ScheduleService.GetNext(_library.Schedules, now);
+
+        ScheduleOccurrence? rawActive = plan.GetRawActive(now);      // 当前时段（忽略总开关/让出）
+        ScheduleOccurrence? next = master
+            ? plan.GetNext(now, yieldedKeys: _scheduleYieldKeys)
+            : plan.GetRawNext(now);
+
+        ScheduleMasterStateText.Text = master ? "已启用" : "已关闭";
+        ScheduleApplyNowButton.IsEnabled = master && IsScheduleTakeoverActive;
+        ScheduleApplyNowButton.ToolTip = master
+            ? "只在时间表接管中可用：把当前时段的目标和智能开关重新下发给设备"
+            : "时间表总开关已关闭，重新下发不可用";
 
         if (ScheduleEmptyText is not null)
         {
             ScheduleEmptyText.Visibility = _library.Schedules.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
+        // 行左侧竖条：只高亮一行。绿 = 正在接管，琥珀 = 当前时段但未执行（让出/待应用/总开关关闭）
+        bool takeoverHighlight = IsScheduleTakeoverActive && master;
+        ScheduleEntry? accentEntry = takeoverHighlight
+            ? _scheduleOccurrence?.Entry
+            : rawActive?.Entry;
+        string accentKey = takeoverHighlight ? "Green" : rawActive is null ? "None" : "Amber";
         foreach (ScheduleEntry entry in _library.Schedules)
         {
-            if (entry.TargetMissing)
-            {
-                entry.StatusText = "目标已删除";
-            }
-            else if (_scheduleOccurrence is not null && ReferenceEquals(entry, _scheduleOccurrence.Entry))
-            {
-                // 设备正在接管这一条时，行状态以“接管中”为准，任何重发失败都不改写成“待应用”
-                entry.StatusText = "接管中";
-            }
-            else if (_pendingScheduleEntry is not null && ReferenceEquals(entry, _pendingScheduleEntry))
-            {
-                entry.StatusText = "待应用（未连接）";
-            }
-            else if (active is not null && ReferenceEquals(entry, active.Entry))
-            {
-                entry.StatusText = _scheduleYieldKeys.Contains(ScheduleYieldKey(entry, active.Start))
-                    ? "已让出"
-                    : "应生效（待下发）";
-            }
-            else
-            {
-                entry.StatusText = "—";
-            }
+            entry.RowAccentKey = ReferenceEquals(entry, accentEntry) ? accentKey : "None";
         }
 
-        ScheduleActiveText.Text = active is null
-            ? "当前时段：无（保持现有基础）"
-            : $"当前时段：{active.Entry.DaysText} · {active.Entry.WindowText} · {ScheduleTarget.Describe(active.Entry.Target, _library)} · {ScheduleService.FormatRemaining(active.End, now)}";
+        // 摘要计数（按最终计划统计；停用/目标已删除/未选星期不参与覆盖计算）
+        // “启用 N 条”的四个分项只统计启用条目：有效/部分/完全被覆盖 + 未生效（目标已删除、
+        // 未选星期、时间无效），四项之和恰好等于 N；停用条目单独计数，不混进分项。
+        int enabledCount = _library.Schedules.Count(e => e.Enabled);
+        int appliedCount = plan.Entries.Count(s => s.Status == SchedulePlanStatus.Applied);
+        int partialCount = plan.Entries.Count(s => s.Status == SchedulePlanStatus.PartiallyCovered);
+        int fullyCount = plan.Entries.Count(s => s.Status == SchedulePlanStatus.FullyCovered);
+        int disabledCount = _library.Schedules.Count(e => !e.Enabled);
+        int inactiveCount = enabledCount - appliedCount - partialCount - fullyCount;
+        int missingCount = _library.Schedules.Count(e => e.TargetMissing);
+        int noDaysCount = _library.Schedules.Count(e => !e.TargetMissing && !e.HasAnyDay);
 
-        ScheduleNextText.Text = next is null
-            ? "下一条生效：没有启用的时段"
-            : $"下一条生效：{ScheduleService.FormatRelative(next.Start, now)} · {next.Entry.DaysText} · {ScheduleTarget.Describe(next.Entry.Target, _library)}";
+        ScheduleSummaryText.Text = string.Create(
+            CultureInfo.InvariantCulture,
+            $"总开关：{(master ? "已启用" : "已关闭")} · 启用 {enabledCount} 条（有效 {appliedCount} / 部分 {partialCount} / 完全被覆盖 {fullyCount} / 未生效 {inactiveCount}）· 停用 {disabledCount} 条 · 目标已删除 {missingCount} 条 · 未选星期 {noDaysCount} 条");
 
-        if (_pendingScheduleEntry is not null && _scheduleOccurrence is null)
+        string runState;
+        if (!master)
+        {
+            runState = "总开关已关闭，不执行";
+        }
+        else if (IsScheduleTakeoverActive)
+        {
+            runState = "接管中";
+        }
+        else if (rawActive is null)
+        {
+            runState = _library.Schedules.Count > 0 && _library.Schedules.All(e => !e.Enabled)
+                ? "全部停用"
+                : "无生效时段";
+        }
+        else if (_scheduleYieldKeys.Contains(ScheduleYieldKey(rawActive.Entry, rawActive.Start)))
+        {
+            runState = "已让出（本时段不再接管）";
+        }
+        else if (_serialClient.State != ConnectionState.Connected || !_isEnhanced || _pendingScheduleEntry is not null)
+        {
+            runState = "待应用（设备未连接）";
+        }
+        else
+        {
+            runState = "待应用";
+        }
+
+        if (rawActive is null)
+        {
+            ScheduleActiveText.Text = $"当前时段：无（保持现有基础） · 运行态：{runState}";
+        }
+        else
+        {
+            // 总开关关闭时 runState 已经是“总开关已关闭，不执行”，末尾只标注预览，避免同一句话重复两次
+            string activeTail = master
+                ? ScheduleService.FormatRemaining(rawActive.End, now)
+                : $"{ScheduleService.FormatRemaining(rawActive.End, now)}（仅预览）";
+            ScheduleActiveText.Text =
+                $"当前时段：{rawActive.Entry.DaysText} · {rawActive.Entry.WindowText} · " +
+                $"{ScheduleTarget.Describe(rawActive.Entry.Target, _library)} · 运行态：{runState} · " +
+                activeTail;
+        }
+
+        if (next is null)
+        {
+            ScheduleNextText.Text = master
+                ? "下一条生效：没有启用的时段"
+                : "下一条生效：没有参与计划的时间段（不执行）";
+        }
+        else
+        {
+            ScheduleNextText.Text =
+                $"下一条生效{(master ? string.Empty : "（不执行）")}：" +
+                $"{ScheduleService.FormatRelative(next.Start, now)} · {next.Entry.DaysText} · " +
+                $"{ScheduleTarget.Describe(next.Entry.Target, _library)}";
+        }
+
+        if (master && _pendingScheduleEntry is not null && _scheduleOccurrence is null)
         {
             SchedulePendingText.Visibility = Visibility.Visible;
             SchedulePendingText.Text =
@@ -6405,13 +7148,43 @@ public partial class MainWindow : Window
             SchedulePendingText.Visibility = Visibility.Collapsed;
         }
 
-        ScheduleDeviceText.Text = _serialClient.State != ConnectionState.Connected
-            ? "设备未连接：到点只记录待接管，连上后补发"
-            : !_isEnhanced
-                ? (_serialClient.IsFirmwareRejected ? "固件版本过旧：时间表无法下发" : "设备已连接：等待固件握手")
-                : "设备已就绪：到点由时间表接管";
+        ScheduleDeviceText.Text = !master
+            ? "总开关已关闭：时间表不评估、不接管；行启用开关只读"
+            : _serialClient.State != ConnectionState.Connected
+                ? "设备未连接：到点只记录待接管，连上后补发"
+                : !_isEnhanced
+                    ? (_serialClient.IsFirmwareRejected ? "固件版本过旧：时间表无法下发" : "设备已连接：等待固件握手")
+                    : "设备已就绪：到点由时间表接管";
 
+        UpdateSchedulePlanCard(plan, master);
         UpdateSyncBadge();
+    }
+
+    /// <summary>
+    /// “最终执行计划”卡片：按星期组合分组的最终区间 + 冲突汇总。计划或目标名称变化时才重建行，
+    /// 避免每帧设备状态都重排界面。
+    /// </summary>
+    private void UpdateSchedulePlanCard(SchedulePlanResult plan, bool master)
+    {
+        string planKey = plan.Signature + "|" + _scheduleTargetsSignature;
+        if (!string.Equals(planKey, _schedulePlanSignature, StringComparison.Ordinal))
+        {
+            _schedulePlanSignature = planKey;
+            SchedulePlanRows.Clear();
+            foreach (SchedulePlanGroup group in plan.Groups)
+            {
+                string target = ScheduleTarget.Describe(group.Entry.Target, _library);
+                SchedulePlanRows.Add(
+                    $"{group.DaysText} {group.WindowText} → {target}{(group.SmartEnabled ? "（智能开）" : string.Empty)}");
+            }
+        }
+
+        SchedulePlanEmptyText.Visibility = plan.Groups.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        SchedulePlanMasterOffText.Visibility = master ? Visibility.Collapsed : Visibility.Visible;
+        SchedulePlanConflictText.Text = plan.ConflictSummary;
+        SchedulePlanConflictText.Foreground = plan.Conflicts.Count == 0
+            ? (Brush)FindResource("TextMutedBrush")
+            : (Brush)FindResource("SegmentTakeoverOnBrush");
     }
 
     // === 曲线页同步提示 ===
@@ -7136,6 +7909,7 @@ public partial class MainWindow : Window
 
     private void TogglePause()
     {
+        bool resuming = _isPaused;
         _isPaused = !_isPaused;
         ClearSmartOverride();
         _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
@@ -7143,6 +7917,30 @@ public partial class MainWindow : Window
         RefreshTray();
         UpdateModeButtonsFromState();
         UpdateSmartUi();
+
+        if (resuming)
+        {
+            ResendScheduleAfterPauseResume();
+        }
+    }
+
+    /// <summary>
+    /// 暂停期间电脑静默满 20 秒，设备会自己清掉时间表接管（固件 4.1.1）；恢复推送后按当前时段重新下发，
+    /// 不用等下一次 10 秒定时评估。总开关关闭或设备未就绪都不做事。
+    /// 电脑这边还记着接管（暂停期间可能没收到设备的 sched=0）时用 force 重发当前时段；
+    /// 否则走正常评估进入接管。force 不会重复弹“已交给时间表”（只有新进入接管才提示）。
+    /// </summary>
+    private void ResendScheduleAfterPauseResume()
+    {
+        if (_isPaused ||
+            !_library.ScheduleMasterEnabled ||
+            _serialClient.State != ConnectionState.Connected ||
+            !_isEnhanced)
+        {
+            return;
+        }
+
+        _ = EvaluateScheduleAsync(force: IsScheduleTakeoverActive);
     }
 
     private void SignalIntervalChanged()
@@ -7485,7 +8283,7 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 最大化/还原时同步标题栏图标、根元素描边和窗口尺寸限制。
-    /// 最大化时去掉 1 像素描边并用负边距抵消 WindowChrome 的调整边框（厚度取实际配置值），让内容贴住工作区四边。
+    /// 最大化时去掉 1 像素描边；最大化矩形已严格等于工作区，内容直接铺满，不再用负边距抵消调整边框。
     /// </summary>
     private void UpdateWindowStateUi()
     {
@@ -7493,11 +8291,7 @@ public partial class MainWindow : Window
         WindowState previousState = _lastNonMinimizedState;
 
         RootWindowBorder.BorderThickness = maximized ? new Thickness(0) : new Thickness(1);
-        // 最大化时窗口比可见工作区多出一圈调整边框，用负边距抵消；厚度取 WindowChrome 的实际值，不写死
-        Thickness resizeBorder = WindowChrome.GetWindowChrome(this)?.ResizeBorderThickness ?? new Thickness();
-        RootWindowBorder.Margin = maximized
-            ? new Thickness(-resizeBorder.Left, -resizeBorder.Top, -resizeBorder.Right, -resizeBorder.Bottom)
-            : new Thickness(0);
+        RootWindowBorder.Margin = new Thickness(0);
         // 普通状态才套普通状态的限值；最大化和最小化都放开。最小化时如果收回限值，
         // 之后从最小化直接恢复成最大化（托盘、任务栏）就带着限值，会被裁小
         bool limitNormal = WindowState == WindowState.Normal;
@@ -7555,7 +8349,8 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 自绘标题栏（WindowChrome）的窗口最大化时，系统默认按整个显示器的大小来铺，会盖住任务栏。
-    /// 这里把最大化的位置和尺寸改成“工作区外面多一圈调整边框”：边框落在屏幕外，内容再由负边距对齐到工作区四边。
+    /// 这里把最大化的矩形严格设成工作区：位置取工作区相对显示器原点的偏移，尺寸取工作区大小，
+    /// 不再加减调整边框（加减会让窗口比工作区多出一圈，标题栏顶部被切到屏幕外）。
     /// 只改最大化的位置和尺寸；WPF 按 MinWidth/MaxWidth 算出的拖动范围不动，限值裁剪由补应用回调照常处理。
     /// </summary>
     private IntPtr WndProcMaximizeWorkArea(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -7571,14 +8366,10 @@ public partial class MainWindow : Window
         if (GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ref monitorInfo))
         {
             NativeMinMaxInfo mmi = Marshal.PtrToStructure<NativeMinMaxInfo>(lParam);
-            DpiScale dpi = VisualTreeHelper.GetDpi(this);
-            Thickness border = WindowChrome.GetWindowChrome(this)?.ResizeBorderThickness ?? new Thickness();
-            int borderX = (int)Math.Round(border.Left * dpi.DpiScaleX);
-            int borderY = (int)Math.Round(border.Top * dpi.DpiScaleY);
-            mmi.ptMaxPosition.X = monitorInfo.rcWork.Left - monitorInfo.rcMonitor.Left - borderX;
-            mmi.ptMaxPosition.Y = monitorInfo.rcWork.Top - monitorInfo.rcMonitor.Top - borderY;
-            mmi.ptMaxSize.X = monitorInfo.rcWork.Right - monitorInfo.rcWork.Left + 2 * borderX;
-            mmi.ptMaxSize.Y = monitorInfo.rcWork.Bottom - monitorInfo.rcWork.Top + 2 * borderY;
+            mmi.ptMaxPosition.X = monitorInfo.rcWork.Left - monitorInfo.rcMonitor.Left;
+            mmi.ptMaxPosition.Y = monitorInfo.rcWork.Top - monitorInfo.rcMonitor.Top;
+            mmi.ptMaxSize.X = monitorInfo.rcWork.Right - monitorInfo.rcWork.Left;
+            mmi.ptMaxSize.Y = monitorInfo.rcWork.Bottom - monitorInfo.rcWork.Top;
             Marshal.StructureToPtr(mmi, lParam, false);
         }
 

@@ -142,4 +142,20 @@ public sealed class AppSettings
 
     /// <summary>监控页“智能风速”条的光点动效；旧配置没有这个键时默认开启。</summary>
     public bool SmartSpeedAnimation { get; set; } = true;
+
+    /// <summary>
+    /// 时间表“本时段已让出”的键："{entry.Id}|{windowStart:yyyyMMddHHmm}"。
+    /// 随 config.json 持久化（v3.2.0）；同一个窗口重启后仍不接管，下一窗口照常。
+    /// </summary>
+    public List<string> ScheduleYieldKeys { get; set; } = [];
+
+    /// <summary>启动/保存时清理让出键：补空、去重、删除早于“现在 − 8 天”的键、最多 200 条。</summary>
+    public void NormalizeScheduleYields() => NormalizeScheduleYields(DateTime.Now);
+
+    /// <summary>带时间参数的重载，便于自测；规则与无参版本完全一致。</summary>
+    public void NormalizeScheduleYields(DateTime now)
+    {
+        ScheduleYieldKeys ??= [];
+        ScheduleYield.Normalize(ScheduleYieldKeys, now);
+    }
 }

@@ -29,6 +29,9 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
     private bool _sat;
     private bool _sun;
     private string _statusText = "—";
+    private SchedulePlanStatus _planStatus = SchedulePlanStatus.Disabled;
+    private string _rowAccentKey = "None";
+    private bool _deleteArmed;
 
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
 
@@ -267,6 +270,72 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
         set => Set(ref _statusText, value ?? "—");
     }
 
+    /// <summary>
+    /// 最终执行计划里的状态（绿/橙/红/灰），只用于界面着色，不写进 profiles.json。
+    /// 由 SchedulePlan.Build 在计划刷新时写入并触发属性通知。
+    /// </summary>
+    [JsonIgnore]
+    public SchedulePlanStatus PlanStatus
+    {
+        get => _planStatus;
+        set
+        {
+            if (Set(ref _planStatus, value))
+            {
+                OnPropertyChanged(nameof(PlanStatusText));
+                OnPropertyChanged(nameof(PlanDotColorKey));
+            }
+        }
+    }
+
+    /// <summary>状态点的可读文字（完全应用 / 部分被覆盖 / 完全被覆盖 / 停用 …）。</summary>
+    [JsonIgnore]
+    public string PlanStatusText => SchedulePlanStatusInfo.Text(_planStatus);
+
+    /// <summary>状态点颜色键：Green / Orange / Red / Grey，界面据此选画刷。</summary>
+    [JsonIgnore]
+    public string PlanDotColorKey => SchedulePlanStatusInfo.ColorKey(_planStatus);
+
+    /// <summary>
+    /// 行左侧 3px 竖条（只用于当前时段高亮，不持久化）：Green = 正在接管，Amber = 当前时段但未执行，None = 普通行。
+    /// 由 UpdateScheduleUi 按计划写入。
+    /// </summary>
+    [JsonIgnore]
+    public string RowAccentKey
+    {
+        get => _rowAccentKey;
+        set
+        {
+            if (Set(ref _rowAccentKey, value ?? "None"))
+            {
+                OnPropertyChanged(nameof(RowAccentVisible));
+            }
+        }
+    }
+
+    [JsonIgnore]
+    public bool RowAccentVisible => _rowAccentKey is "Green" or "Amber";
+
+    /// <summary>
+    /// 时间表行删除按钮的两步确认状态（只用于界面，不持久化）。
+    /// 第一次点为 true（显示红色 ×），第二次才真正删除；点页面其它位置复位。
+    /// </summary>
+    [JsonIgnore]
+    public bool DeleteArmed
+    {
+        get => _deleteArmed;
+        set
+        {
+            if (Set(ref _deleteArmed, value))
+            {
+                OnPropertyChanged(nameof(DeleteLabel));
+            }
+        }
+    }
+
+    [JsonIgnore]
+    public string DeleteLabel => _deleteArmed ? "×" : "−";
+
     public bool IsDayEnabled(DayOfWeek day) => day switch
     {
         DayOfWeek.Monday => _mon,
@@ -389,10 +458,8 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
         }
 
         Target = ScheduleTarget.NormalizeKey(_target);
-        if (!HasAnyDay)
-        {
-            _mon = _tue = _wed = _thu = _fri = true;
-        }
+        // v3.2.0：允许一个星期一都不选；未选星期的条目保存后不参与计划与覆盖计算，
+        // 不再强制改成一至五（旧行为会让用户无法表达“暂时不生效”的条目）。
 
         OnPropertyChanged(string.Empty);
     }
@@ -462,6 +529,164 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
         }
 
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
+}
+
+/// <summary>
+/// 时间表条目在最终执行计划里的状态。灰色 = 不参与计划；红/橙/绿 = 参与后被完全覆盖/部分覆盖/完全应用。
+/// 只用于界面显示，不持久化。
+/// </summary>
+public enum SchedulePlanStatus
+{
+    Disabled,
+    TargetMissing,
+    NoDays,
+    InvalidTime,
+    FullyCovered,
+    PartiallyCovered,
+    Applied
+}
+
+public static class SchedulePlanStatusInfo
+{
+    /// <summary>灰色：停用 / 目标已删除 / 未选星期 / 时间无效，不参与计划和覆盖计算。</summary>
+    public static bool IsGrey(SchedulePlanStatus status) =>
+        status is SchedulePlanStatus.Disabled or SchedulePlanStatus.TargetMissing
+            or SchedulePlanStatus.NoDays or SchedulePlanStatus.InvalidTime;
+
+    public static string Text(SchedulePlanStatus status) => status switch
+    {
+        SchedulePlanStatus.Disabled => "已停用",
+        SchedulePlanStatus.TargetMissing => "目标已删除",
+        SchedulePlanStatus.NoDays => "未选星期",
+        SchedulePlanStatus.InvalidTime => "时间无效",
+        SchedulePlanStatus.FullyCovered => "完全被覆盖",
+        SchedulePlanStatus.PartiallyCovered => "部分被覆盖",
+        _ => "完全应用"
+    };
+
+    /// <summary>界面用的颜色键；Grey / Red / Orange / Green。</summary>
+    public static string ColorKey(SchedulePlanStatus status) => status switch
+    {
+        SchedulePlanStatus.Applied => "Green",
+        SchedulePlanStatus.PartiallyCovered => "Orange",
+        SchedulePlanStatus.FullyCovered => "Red",
+        _ => "Grey"
+    };
+}
+
+/// <summary>
+/// “本时段已让出”的持久化键："{entry.Id}|{windowStart:yyyyMMddHHmm}"。
+/// 键随 config.json（AppSettings.ScheduleYieldKeys）保存；这里只提供生成/解析/清理，
+/// 不依赖存储位置，算法和 UI 都能复用。
+/// </summary>
+public static class ScheduleYield
+{
+    /// <summary>窗口开始时间早于“现在 − 8 天”的键会被清理。</summary>
+    public const int RetentionDays = 8;
+
+    /// <summary>最多保留的让出键数量。</summary>
+    public const int MaxKeys = 200;
+
+    private const string StampFormat = "yyyyMMddHHmm";
+
+    public static string CreateKey(ScheduleEntry entry, DateTime windowStart) =>
+        CreateKey(entry.Id, windowStart);
+
+    public static string CreateKey(string? entryId, DateTime windowStart) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"{entryId}|{windowStart:yyyyMMddHHmm}");
+
+    public static bool TryParse(string? key, out string entryId, out DateTime windowStart)
+    {
+        entryId = string.Empty;
+        windowStart = default;
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+
+        int separator = key.IndexOf('|');
+        if (separator <= 0 || separator != key.LastIndexOf('|'))
+        {
+            return false;
+        }
+
+        string id = key[..separator];
+        string stamp = key[(separator + 1)..];
+        if (id.Length == 0 ||
+            stamp.Length != StampFormat.Length ||
+            !DateTime.TryParseExact(
+                stamp,
+                StampFormat,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out windowStart))
+        {
+            windowStart = default;
+            return false;
+        }
+
+        entryId = id;
+        return true;
+    }
+
+    /// <summary>
+    /// 原地规范化：删掉格式错误/超过 8 天的键、去重、最多保留 200 条（优先保留窗口开始时间最新的）。
+    /// 传 now 便于自测；正式启动时用 DateTime.Now。
+    /// </summary>
+    public static void Normalize(IList<string>? keys, DateTime now)
+    {
+        if (keys is null)
+        {
+            return;
+        }
+
+        DateTime cutoff = now.AddDays(-RetentionDays);
+        var parsed = new List<(string Key, DateTime Start)>(keys.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? key in keys)
+        {
+            if (!TryParse(key, out _, out DateTime start) || start < cutoff)
+            {
+                continue;
+            }
+
+            if (!seen.Add(key!))
+            {
+                continue;
+            }
+
+            parsed.Add((key!, start));
+        }
+
+        if (parsed.Count > MaxKeys)
+        {
+            var indices = new List<int>(parsed.Count);
+            for (int i = 0; i < parsed.Count; i++)
+            {
+                indices.Add(i);
+            }
+
+            indices.Sort((a, b) => parsed[b].Start.CompareTo(parsed[a].Start));
+            indices.RemoveRange(MaxKeys, indices.Count - MaxKeys);
+            indices.Sort();
+
+            var trimmed = new List<(string Key, DateTime Start)>(MaxKeys);
+            foreach (int index in indices)
+            {
+                trimmed.Add(parsed[index]);
+            }
+
+            parsed = trimmed;
+        }
+
+        keys.Clear();
+        foreach ((string key, _) in parsed)
+        {
+            keys.Add(key);
+        }
     }
 }
 

@@ -472,6 +472,35 @@
         <Setter Property="Padding" Value="8,0" />
     </Style>
 
+    <!-- 列表行内的小按钮（曲线槽位、挡位、时间表共用）：+ 槽位 / + 时间段 / 复制等 -->
+    <Style x:Key="CurveRowButton" TargetType="Button" BasedOn="{StaticResource SmallSubtleButtonStyle}">
+        <Setter Property="MinWidth" Value="24" />
+        <Setter Property="Height" Value="24" />
+        <Setter Property="Padding" Value="4,0" />
+        <Setter Property="FontSize" Value="10.5" />
+    </Style>
+
+    <!-- 列表行删除（槽位 / 挡位 / 时间表共用）：删除按钮在卡片外、淡灰透明底；
+         两步确认，第一次点变红色 ×（绑定模型 DeleteArmed），第二次才删除。 -->
+    <Style x:Key="RowDeleteButton" TargetType="Button" BasedOn="{StaticResource SmallSubtleButtonStyle}">
+        <Setter Property="Width" Value="22" />
+        <Setter Property="MinWidth" Value="22" />
+        <Setter Property="Height" Value="24" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding DeleteArmed}" Value="True">
+                <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+                <Setter Property="Background" Value="#1AE11D48" />
+                <Setter Property="BorderBrush" Value="#55E11D48" />
+                <Setter Property="BorderThickness" Value="1" />
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
     <!-- 监控页模式行的分段：没点亮用浅蓝底，点亮用主题蓝实底；时间表接管中整行换成橘色系。
          画刷键在 MainWindow 里按面板资源覆盖，所以这里全部用 DynamicResource。 -->
     <Style x:Key="ModeSegmentStyle" TargetType="RadioButton">
