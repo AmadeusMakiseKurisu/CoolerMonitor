@@ -1,3 +1,5 @@
+// CoolerMonitor 固件 v3.2.0（协议 v3）：上电/断联的 OFFLINE 与 MANUAL、温度 --、
+// 智能期间按风速键的预设显示。协议帧和 #STATE 字段不变。
 #include <Arduino.h>
 #include <BluetoothSerial.h>
 #include <Adafruit_GFX.h>
@@ -92,6 +94,19 @@ float periodMaxGpu = -1000.0f;
 float lastT = 0.0f;
 bool hasLastT = false;
 bool periodHasData = false;
+
+// 本次上电后是否收到过电脑联系、是否已满 20 秒离线、离线后是否被按键转成手动；
+// 以及 CPU/GPU 两路温度是否收到过。都只放内存，不写 NVS。
+bool pcSeen = false;
+bool offlineMode = true;
+bool offlineManual = false;
+bool cpuValid = false;
+bool gpuValid = false;
+
+// 智能期间按风速键的预设显示：预设风速与 3 秒固定显示的截止。
+// 显示期间 Fan 行最右侧的星形标记闪烁；满 3 秒直接回到实时实际值，不再预设/实际交替。
+uint8_t presetDuty = 0;
+unsigned long presetShowUntil = 0;
 
 unsigned long lastContactMs = 0;
 unsigned long lastPeriodMs = 0;
@@ -203,18 +218,30 @@ bool isManualMode() {
   return cfg.slotCount == 0 || mode > cfg.slotCount;
 }
 
+// 电脑在线：本次上电后联系过，并且最近一次联系在 20 秒内。
 bool pcOnline() {
-  return (millis() - lastContactMs) <= OFFLINE_MS;
+  return pcSeen && (millis() - lastContactMs) <= OFFLINE_MS;
 }
 
-// 智能是否正叠在基础上：智能开着，或时间表时段开了智能。决定进手动的起点。
-bool smartActive() {
-  return direct == 1 || (direct == 2 && schedSmart);
+// 收到任何非空电脑行（#HELLO、命令、CPU/GPU）都算电脑联系；首次联系把 pcSeen 置真。
+void markPcContact() {
+  lastContactMs = millis();
+  if (!pcSeen) pcSeen = true;
 }
 
 // 智能离线结束后保持的输出是否生效：有保持值并且电脑还没重新联系上。
 bool offlineHoldActive() {
   return offlineHoldDuty >= 0.0f && !pcOnline();
+}
+
+// 预设显示只在全局智能直控（direct == 1）且电脑在线时有效；
+// 时间表时段开的智能（direct == 2 && schedSmart）不算，按键会先结束时间表接管。
+bool presetEligible() {
+  return direct == 1 && pcOnline() && !offlineMode;
+}
+
+void cancelPreset() {
+  presetShowUntil = 0;
 }
 
 float evaluateCurve(const CurvePoint* pts, float t) {
@@ -333,18 +360,26 @@ void applyFrequency(int hz) {
 }
 
 // ===== 控制 =====
-// 输出目标的优先级：校准 > 时间表（没开智能） > 电脑直控 > 智能离线结束后的保持值 > 基础。
+// 输出目标的优先级：校准 > 离线（手动/保持值/离线风速） > 时间表（没开智能） > 电脑直控 > 基础。
 float computeTarget() {
   // 1. 校准接管：输出由电脑下发的 pcDuty 决定
   if (cal != 0) {
     return pcOnline() ? pcDuty : (float)cfg.offDuty;
   }
 
-  // 2. 时间表接管且该时段没开智能：按目标槽位的曲线或固定风速出风
+  // 2. 满 20 秒离线：离线后按过键就用手动风速，否则用保持值，再否则离线风速。
+  //    时间表的固定风速也必须在这里被截住，不能再无条件返回 schedDuty。
+  if (!pcOnline()) {
+    if (offlineManual) return (float)cfg.manualDuty;
+    if (offlineHoldDuty >= 0.0f) return offlineHoldDuty;
+    return (float)cfg.offDuty;
+  }
+
+  // 3. 时间表接管且该时段没开智能：按目标槽位的曲线或固定风速出风
   if (direct == 2 && !schedSmart) {
     if (schedSlot != 0) {
-      // 规则与槽位模式一致：目标越界、没有温度或离线都按 offDuty
-      if (!pcOnline() || !hasLastT || schedSlot > cfg.slotCount) {
+      // 规则与槽位模式一致：目标越界或没有温度都按 offDuty
+      if (!hasLastT || schedSlot > cfg.slotCount) {
         return cfg.offDuty;
       }
       return evaluateCurve(cfg.slots[schedSlot - 1].pts, lastT);
@@ -352,18 +387,9 @@ float computeTarget() {
     return (float)schedDuty;
   }
 
-  // 3. 智能，或时间表接管且该时段开了智能：电脑直控
+  // 4. 智能，或时间表接管且该时段开了智能：电脑直控
   if (direct != 0) {
-    if (pcOnline()) return pcDuty;
-    // 全局智能离线：等 200 ms 节拍做离线迁移前的短暂间隙也先保持当前输出，
-    // 避免按键或周期 tick 先把输出推到 offDuty
-    if (direct == 1) return currentDuty;
-    return (float)cfg.offDuty;
-  }
-
-  // 4. 智能离线结束后保持的输出：智能结束时记下的就是当时的 currentDuty
-  if (offlineHoldActive()) {
-    return offlineHoldDuty;
+    return pcDuty;
   }
 
   // 5. 按基础：手动用 manualDuty，槽位用曲线
@@ -371,7 +397,7 @@ float computeTarget() {
     return cfg.manualDuty;
   }
 
-  if (!pcOnline() || !hasLastT) {
+  if (!hasLastT) {
     return cfg.offDuty;
   }
 
@@ -772,12 +798,9 @@ uint8_t manualModeIndex() {
   return m < 1 ? 1 : m;
 }
 
-// 进手动的起点：智能（含开了智能的时段）在跑且有温度时，取当前槽位曲线在当前温度下的值，
-// 免得把智能的输出当成基准；否则取当前输出，保证输出不跳。要在结束接管、换槽位表之前调用。
+// 进手动的起点：一律取当前实际输出，避免按键进手动时输出跳变。
+// 要在结束接管、换槽位表之前调用。
 uint8_t manualStartDuty() {
-  if (smartActive() && hasLastT && mode >= 1 && mode <= cfg.slotCount) {
-    return (uint8_t)constrain((int)lroundf(evaluateCurve(cfg.slots[mode - 1].pts, lastT)), 0, 100);
-  }
   return (uint8_t)constrain((int)lroundf(currentDuty), 0, 100);
 }
 
@@ -794,13 +817,15 @@ void endSmartHold() {
   offlineHoldDuty = -1.0f;
 }
 
-// #MODE M：已是手动就沿用 manualDuty，从槽位进入按进手动的起点规则取值。
+// #MODE M：自由手动（已是手动且没有挡位）沿用设计 manualDuty；
+// 从槽位、从挡位进入时按进手动的起点规则改用当前输出。
 void enterManual() {
   bool wasManual = isManualMode();
+  bool hadGear = gearNo > 0;
   uint8_t startDuty = manualStartDuty();
   endSched();  // 结束时间表接管；智能保持
   endSmartHold();  // 电脑明确改基础，智能离线结束后的保持值作废
-  if (!wasManual) {
+  if (!wasManual || hadGear) {
     cfg.manualDuty = startDuty;
   }
   mode = manualModeIndex();
@@ -843,6 +868,14 @@ void pcManualSet(int value) {
   scheduleSave();
 }
 
+// 智能直控（direct == 1）时按风速键：把按键后的手动基准作为预设值稳定显示 3 秒，
+// 期间 Fan 行最右侧的小星形闪烁；3 秒内再按重新计时，满 3 秒直接回到实时实际值。
+void notePresetFromKey() {
+  if (!presetEligible()) return;
+  presetDuty = cfg.manualDuty;
+  presetShowUntil = millis() + 3000UL;
+}
+
 // 按键改完基础后的收尾：清掉智能离线结束后的保持值（改由基础接管）和 gearNo
 // （进手动的是自定义值，离开手动不再算挡位），记来源为按键，立即生效、刷屏并上报。
 // keepOfflineHold：模式键在保持值生效时传 true，保持值继续贯穿这次模式选择。
@@ -857,23 +890,35 @@ void keyBaseChanged(bool keepOfflineHold) {
 }
 
 // 调速键的公共部分：结束时间表接管，基础是槽位时先按起点规则变成手动；
-// 智能离线结束后已有保持值时，手动基础也从保持的输出起步。返回加减前的手动风速。
+// 有挡位或智能离线保持值时，手动基础也从当前输出起步。返回加减前的手动风速。
 int keyEnterManual() {
   uint8_t startDuty = manualStartDuty();
   endSched();  // 结束时间表接管；智能保持
-  // 智能结束后保持值优先：基础已经是手动也从它起步，不在过时的 manualDuty 上加减
-  if (!isManualMode() || offlineHoldActive()) {
+  // 只有自由手动（已是手动、没有挡位、没有保持值）保留设计 manualDuty
+  if (!isManualMode() || gearNo > 0 || offlineHoldActive()) {
     cfg.manualDuty = startDuty;
   }
   mode = manualModeIndex();
   return cfg.manualDuty;
 }
 
-// 调速键短按：加减 5。
+// 调速键短按：加减 5。起点不是 5 的倍数时先对齐到相邻的 5 的倍数，避免调速后停在 47 这类值。
 void manualStep(int delta) {
   if (cal != 0) return;  // 校准期间输出归电脑管，按键忽略
   int start = keyEnterManual();
-  cfg.manualDuty = (uint8_t)constrain(start + delta, 0, 100);
+  int next;
+  if (start % 5 == 0) {
+    next = start + delta;
+  } else if (delta > 0) {
+    next = (start / 5 + 1) * 5;  // 47/48 → 50
+  } else if (delta < 0) {
+    next = (start / 5) * 5;      // 47/48 → 45
+  } else {
+    next = start;
+  }
+  cfg.manualDuty = (uint8_t)constrain(next, 0, 100);
+  notePresetFromKey();  // 智能直控时临时显示预设值
+  if (!pcOnline()) offlineManual = true;  // 离线按键：从 OFFLINE 转 MANUAL，保持到重连
   keyBaseChanged(false);
 }
 
@@ -882,11 +927,39 @@ void keyManualSet(int value) {
   if (cal != 0) return;  // 校准期间输出归电脑管，按键忽略
   keyEnterManual();
   cfg.manualDuty = (uint8_t)constrain(value, 0, 100);
+  notePresetFromKey();  // 智能直控时临时显示预设值
+  if (!pcOnline()) offlineManual = true;  // 离线按键：从 OFFLINE 转 MANUAL，保持到重连
+  keyBaseChanged(false);
+}
+
+// 模式键短按：时间表接管且电脑在线时，只结束接管、回到底层基础，不前进槽位。
+void keyExitSched() {
+  if (cal != 0) return;  // 校准期间输出归电脑管，按键忽略
+  endSched();
+  lastSrc = 'k';
+  updateControl(true);
+  forceDisplay();
+  sendState();
+  scheduleSave();
+}
+
+// 风速键在时间表接管时的第一下：只结束接管并进入手动，不调速；第二下才走正常加减。
+void keySchedToManual() {
+  if (cal != 0) return;  // 校准期间输出归电脑管，按键忽略
+  uint8_t startDuty = manualStartDuty();  // 进手动的起点一律取当前实际输出
+  keyEnterManual();
+  // 自由手动基础时 keyEnterManual 会保留设计值；时间表接管中第一下必须从当前输出起步，
+  // 否则结束 SCHED 后输出会跳到设计 manualDuty。
+  cfg.manualDuty = startDuty;
+  // 20 秒边界：电脑已判离线但迁移还没来得及跑，也要从 OFFLINE 转 MANUAL。
+  // 上面已把 manualDuty 设为当前输出，置位后 computeTarget 走 manualDuty 而不是 offDuty。
+  if (!pcOnline()) offlineManual = true;
   keyBaseChanged(false);
 }
 
 void nextMode() {
   if (cal != 0) return;  // 校准期间输出归电脑管，按键忽略
+  if (!pcOnline()) return;  // 满 20 秒离线后模式键短按忽略；长按开关屏照旧
 
   uint8_t startDuty = manualStartDuty();
   bool holdActive = offlineHoldActive();
@@ -910,6 +983,7 @@ void nextMode() {
   keyBaseChanged(holdActive);
 }
 
+// 频率键只改 PWM 频率：不碰模式/挡位/手动风速/来源，OFFLINE 继续保持 OFFLINE，输出不变。
 void setFrequency(int hz) {
   applyFrequency(hz);
   forceDisplay();
@@ -1012,8 +1086,8 @@ void handleCommand(const String& raw) {
     }
     lastContactMs = millis();
     cfg.offDuty = (uint8_t)v;
-    // 上面刚刷新过 lastContactMs，离线判断实际不会成立；新的离线风速由下一个 200 ms 节拍
-    // 按现有优先级生效。智能离线结束后的保持值也在 200 ms 节拍的离线分支里处理，不在这里改。
+    // 在线时 offDuty 不参与输出；新的离线风速在下次断联迁移时作为保持值生效。
+    // 保持值只在“在线→离线”边沿记一次，不在这里改。
     sendState();
     scheduleSave();
     return;
@@ -1154,6 +1228,8 @@ void handleCommand(const String& raw) {
 }
 
 void handleLine(const String& line) {
+  markPcContact();  // 收到任何非空电脑行都算联系；首次联系置 pcSeen
+
   if (line == "#HELLO") {
     SerialBT.print(F("#HELLO 3\n"));
     binaryMode = true;
@@ -1166,6 +1242,7 @@ void handleLine(const String& line) {
     float value = line.substring(3).toFloat();
     if (!isnan(value)) {
       cpuValue = value;
+      cpuValid = true;
       if (value > periodMaxCpu) periodMaxCpu = value;
       periodHasData = true;
       lastContactMs = millis();
@@ -1177,6 +1254,7 @@ void handleLine(const String& line) {
     float value = line.substring(3).toFloat();
     if (!isnan(value)) {
       gpuValue = value;
+      gpuValid = true;
       if (value > periodMaxGpu) periodMaxGpu = value;
       periodHasData = true;
       lastContactMs = millis();
@@ -1193,7 +1271,12 @@ void handleLine(const String& line) {
 void buttonShort(int index) {
   switch (index) {
     case 0:
-      nextMode();
+      // 时间表接管且电脑在线：只退出时间表，不前进槽位
+      if (direct == 2 && pcOnline()) {
+        keyExitSched();
+      } else {
+        nextMode();
+      }
       break;
     case 1:
       setFrequency((int)cfg.freqHz + 200);
@@ -1202,10 +1285,19 @@ void buttonShort(int index) {
       setFrequency((int)cfg.freqHz - 200);
       break;
     case 3:
-      manualStep(5);
+      // 时间表接管时第一下只退出并进手动，不调速
+      if (direct == 2) {
+        keySchedToManual();
+      } else {
+        manualStep(5);
+      }
       break;
     case 4:
-      manualStep(-5);
+      if (direct == 2) {
+        keySchedToManual();
+      } else {
+        manualStep(-5);
+      }
       break;
   }
 }
@@ -1222,10 +1314,19 @@ void buttonLong(int index) {
       setFrequency(FREQ_DEFAULT);
       break;
     case 3:
-      keyManualSet(100);
+      // 时间表接管时第一下只退出并进手动，不设 100
+      if (direct == 2) {
+        keySchedToManual();
+      } else {
+        keyManualSet(100);
+      }
       break;
     case 4:
-      keyManualSet(0);
+      if (direct == 2) {
+        keySchedToManual();
+      } else {
+        keyManualSet(0);
+      }
       break;
   }
 }
@@ -1267,6 +1368,22 @@ void drawBluetoothIcon(int x, int y) {
   display.drawLine(x + 6, y + 2, x + 2, y + 6, SSD1306_WHITE);
 }
 
+// 预设显示的小星形标记：和蓝牙图标一样用线段画，9x8 的实心五角星，(x,y) 是左上角。
+// 竖向上沿对齐文字顶、下沿对齐行底，正好占满 Fan 行 8px，不用字体 '*'（字形偏上）。
+void drawPresetStar(int x, int y) {
+  display.drawLine(x + 4, y + 0, x + 4, y + 0, SSD1306_WHITE);
+  display.drawLine(x + 3, y + 1, x + 5, y + 1, SSD1306_WHITE);
+  display.drawLine(x + 0, y + 2, x + 8, y + 2, SSD1306_WHITE);
+  display.drawLine(x + 1, y + 3, x + 7, y + 3, SSD1306_WHITE);
+  display.drawLine(x + 2, y + 4, x + 6, y + 4, SSD1306_WHITE);
+  display.drawLine(x + 2, y + 5, x + 3, y + 5, SSD1306_WHITE);
+  display.drawLine(x + 5, y + 5, x + 6, y + 5, SSD1306_WHITE);
+  display.drawLine(x + 1, y + 6, x + 3, y + 6, SSD1306_WHITE);
+  display.drawLine(x + 5, y + 6, x + 7, y + 6, SSD1306_WHITE);
+  display.drawLine(x + 1, y + 7, x + 2, y + 7, SSD1306_WHITE);
+  display.drawLine(x + 6, y + 7, x + 7, y + 7, SSD1306_WHITE);
+}
+
 void updateDisplay() {
   if (!displayOn) {
     if (!displayCleared) {
@@ -1280,7 +1397,13 @@ void updateDisplay() {
   display.clearDisplay();
   display.setCursor(0, 0);
   display.print(F("Mode: "));
-  if (cal == 1) {
+  if (!pcOnline() && offlineManual) {
+    // 离线后被按键转过：一直显示 MANUAL，直到电脑重连
+    display.print(F("MANUAL"));
+  } else if (!pcOnline() || !pcSeen) {
+    // 上电从未连接或满 20 秒离线
+    display.print(F("OFFLINE"));
+  } else if (cal == 1) {
     display.print(F("CALIB"));
   } else if (cal == 2) {
     display.print(F("AMBIENT"));
@@ -1308,7 +1431,21 @@ void updateDisplay() {
   display.println();
   display.println();
 
-  int dutyInt = (int)lroundf(currentDuty);
+  // 智能直控期间按了风速键：预设值稳定显示 3 秒，期间右侧小星形约 250 ms 闪一次；
+  // 满 3 秒直接回到实时实际值（不再做预设/实际交替）。
+  // 离开智能、进入离线保持、重连等情况下 presetEligible() 为假，立即取消覆盖。
+  int dutyInt;
+  bool presetActive = false;
+  if (!presetEligible()) {
+    cancelPreset();
+    dutyInt = (int)lroundf(currentDuty);
+  } else if (presetShowUntil != 0 && (long)(presetShowUntil - millis()) > 0) {
+    dutyInt = (int)presetDuty;
+    presetActive = true;
+  } else {
+    cancelPreset();
+    dutyInt = (int)lroundf(currentDuty);
+  }
   int rpmEstimate = (int)((dutyInt * FAN_MAX_RPM / 100.0f + 5.0f) / 10.0f) * 10;
   // 固定列："Fan:" 占 4 字符，duty 右对齐 3 位 → '%' 固定在字符 7；
   // 空格后 rpm 右对齐 4 位 → "RPM" 固定在字符 13。整行 16 字符。
@@ -1317,14 +1454,33 @@ void updateDisplay() {
   snprintf(fanLine, sizeof(fanLine), "Fan:%3d%% %4dRPM", dutyInt, rpmEstimate);
   display.println(fanLine);
 
+  // 预设显示期间在 Fan 行（y=16）最右侧画闪烁的小星形：约 250 ms 一个相位的亮/灭。
+  // 文字只到第 16 字符（x≈96），星形占 x 118..126，和 Fan 行同一竖向中心。
+  if (presetActive && ((millis() / 250UL) % 2UL) == 0UL) {
+    drawPresetStar(118, 16);
+  }
+
   // "Frequency: " 占 11 字符，频率右对齐 5 位 → "Hz" 固定在字符 16。整行 18 字符。
   char freqLine[24];
   snprintf(freqLine, sizeof(freqLine), "Frequency: %5uHz", (unsigned int)cfg.freqHz);
   display.println(freqLine);
 
   // 温度右对齐 4 位，冒号后固定一格；100.0 会占 5 字符，GPU 列右移 1 格，但仍在 21 字符内。
+  // 没连接、满 20 秒离线或该路还没收到数据时显示 "  --"（与 %4.1f 同宽）。
+  char cpuPart[8];
+  char gpuPart[8];
+  if (pcOnline() && cpuValid) {
+    snprintf(cpuPart, sizeof(cpuPart), "%4.1f", cpuValue);
+  } else {
+    snprintf(cpuPart, sizeof(cpuPart), "  --");
+  }
+  if (pcOnline() && gpuValid) {
+    snprintf(gpuPart, sizeof(gpuPart), "%4.1f", gpuValue);
+  } else {
+    snprintf(gpuPart, sizeof(gpuPart), "  --");
+  }
   char tempLine[32];
-  snprintf(tempLine, sizeof(tempLine), "CPU: %4.1f GPU: %4.1f", cpuValue, gpuValue);
+  snprintf(tempLine, sizeof(tempLine), "CPU: %s GPU: %s", cpuPart, gpuPart);
   display.println(tempLine);
 
   display.println();
@@ -1371,7 +1527,15 @@ void setup() {
     pinMode(BTN_PINS[i], INPUT_PULLDOWN);
   }
 
-  currentDuty = isManualMode() ? (float)cfg.manualDuty : (float)cfg.offDuty;
+  // 上电先按离线态运行：输出直接取离线风速，不用 NVS 里的模式/手动值决定；
+  // mode 仍从 NVS 恢复，只作为首次连上电脑前的基础，Mode 行从第一帧起就是 OFFLINE。
+  pcSeen = false;
+  offlineMode = true;
+  offlineManual = false;
+  cpuValid = false;
+  gpuValid = false;
+  offlineHoldDuty = (float)cfg.offDuty;
+  currentDuty = (float)cfg.offDuty;
   targetDuty = currentDuty;
   applyFrequency(cfg.freqHz);
   applyPwm();
@@ -1412,7 +1576,7 @@ void loop() {
     // 电脑握手收到首帧 #STATE 后会按自己的开关和时间表重新下发。
     // direct 在这里直接清零：endSched 只结束时间表接管，会保留智能，#MODE、#BASE 和按键靠它。
     // 智能离线结束后的保持值不在这里清：lastContactMs 还没刷新，清了会让随后的
-    // updateControl(false) 从保持值掉向离线风速；改由 200 ms 节拍的在线分支清。
+    // updateControl(false) 从保持值掉向离线风速；改由 200 ms 节拍里“离线变在线”的边沿清。
     cal = 0;
     direct = 0;
     endSched();
@@ -1476,28 +1640,43 @@ void loop() {
   // 200 ms 控制/遥测：降速仍按真实 dt 限制在 2%/s，#RPM 提升到 5 Hz。
   if ((now - lastRampMs) >= 200UL) {
     lastRampMs = now;
-    if (!pcOnline()) {
-      // 电脑离线：全局智能在这里结束并建立保持值，输出停在当时的值，之后按键直接在这个值上加减。
-      // 校准期间离线不保持校准输出（它可能是 PC 测底噪时的 0%），保持值取离线风速。
-      // 顺序固定为：记保持值 → 结束智能 → 结束校准 → pcDuty 落到 offDuty；
-      // 最后的 updateControl(false) 从 currentDuty 起步，降速仍受 2%/s 限制。
-      if (direct == 1) {
-        offlineHoldDuty = (cal != 0) ? (float)cfg.offDuty : currentDuty;
-        direct = 0;
-        forceDisplay();
-        // 让仍按 smart=1 跑的电脑尽快看到 smart=0，避免它继续下发的智能 #DUTY 被当成基础设置
-        sendState();
-      }
-      // 校准在离线后结束，免得一直停在 CALIB/AMBIENT、按键也被忽略
-      if (cal != 0) {
-        cal = 0;
-        forceDisplay();
-      }
+
+    // 20 秒宽限期结束、从在线变离线：每个离线周期只迁移一次，不在每个 tick 重写保持值。
+    if (!pcOnline() && !offlineMode) {
+      // 校准中的保持值取离线风速（它可能是 PC 测底噪时的 0%），其余取当时的实际输出。
+      // 顺序固定为：记保持值 → 结束智能/时间表/校准 → pcDuty 落到 offDuty → 上报。
+      offlineHoldDuty = (cal != 0) ? (float)cfg.offDuty : currentDuty;
+      offlineMode = true;
+      // 不清 offlineManual：若按键恰好落在“已满 20 秒、迁移还没来得及跑”的窄窗口里，
+      // 那次按键已经把状态转成 MANUAL，不能被这次迁移覆盖回 OFFLINE。
+      direct = 0;
+      schedSmart = false;
+      schedSlot = 0;
+      schedDuty = 0;
+      cal = 0;
+      cpuValid = false;
+      gpuValid = false;
+      // 不清 hasLastT：温度显示已由 cpuValid/gpuValid 控制，保留离线前的曲线温度，
+      // 让重连后基础/时间表槽位直接按原温度出风，不会先掉到离线风速。
+      cancelPreset();
       pcDuty = (float)cfg.offDuty;
-    } else {
-      // 电脑在线时保持值不再生效，避免旧保持值在下一次离线时复活
+      forceDisplay();
+      // 让仍按 smart=1 跑的电脑尽快看到 smart=0，避免它继续下发的智能 #DUTY 被当成基础设置
+      sendState();
+    } else if (pcOnline() && offlineMode) {
+      // 离线后电脑重新联系上：清保持值和离线手动标记，温度重新等电脑推送；
+      // Mode 回到电脑下发的模式，由电脑重新对账。
+      offlineMode = false;
       offlineHoldDuty = -1.0f;
+      offlineManual = false;
+      cpuValid = false;
+      gpuValid = false;
+      // 不清 hasLastT：规格只要求温度显示回到“等电脑推送”，
+      // 曲线沿用上一次温度是 v3.1.0 的既有行为，避免重连后先掉到离线风速。
+      cancelPreset();
+      forceDisplay();
     }
+
     updateControl(false);
     sendRpm();
   }
