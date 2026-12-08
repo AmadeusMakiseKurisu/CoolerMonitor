@@ -1,6 +1,7 @@
-// CoolerMonitor 固件 v3.3.0（协议 v4）：按键重映射（风速± / 时间表 / 智能 / 模式）、
-// 手动预览（5 秒回退/提交，预览期间不改输出）、设备请求（kact/kseq）、#OLED 开关、
-// 时间表时钟图标。NVS cfg 结构、魔数、版本与二进制帧格式（FRAME_VER=1）都不变。
+// CoolerMonitor 固件 v3.3.2（协议 v4）：按键重映射（风速± / 时间表 / 智能 / 模式）、
+// 手动预览（5 秒回退/提交，预览期间不改输出，起点取存储的手动基础）、设备请求（kact/kseq）、
+// #OLED 屏幕开关、#PAUSE 暂停推送、3 秒蓝牙链路防抖、时间表时钟图标。
+// NVS cfg 结构、魔数、版本与二进制帧格式（FRAME_VER=1）都不变。
 #include <Arduino.h>
 #include <BluetoothSerial.h>
 #include <Adafruit_GFX.h>
@@ -33,6 +34,9 @@ const int PROTO_VERSION = 4;  // #HELLO 4；二进制帧 FRAME_VER 仍为 1
 const unsigned long DEBOUNCE_MS = 50;
 const unsigned long LONGPRESS_MS = 500;
 const unsigned long OFFLINE_MS = 20000;
+// 蓝牙链路断开防抖（v3.3.2）：hasClient() 由真变假后满 3 秒才判离线，四项（强制点亮、蓝牙图标、
+// 时钟、Mode 行 OFFLINE）一次性同时切换；3 秒内恢复当作同一会话，整段状态不变。
+const unsigned long LINK_DEBOUNCE_MS = 3000;
 const unsigned long SAVE_DELAY_MS = 3000;
 const unsigned long DISPLAY_INTERVAL_MS = 150;
 const unsigned long PREVIEW_TIMEOUT_MS = 5000;  // 手动预览：5 秒无操作回退/提交
@@ -177,7 +181,7 @@ uint8_t frSeq = 0;
 uint8_t frVer = 0;
 uint16_t frLen = 0;
 uint16_t frPos = 0;
-// 收帧缓冲：v4 的 #STATE 最坏约 572 B（8 槽 × 5 点 + v4 字段），收/发用同一上限，留足余量。
+// 收帧缓冲：v4 的 #STATE 最坏约 581 B（8 槽 × 5 点 + v4 字段 + v3.3.2 paused=），收/发用同一上限，留足余量。
 uint8_t frPayload[768];
 uint8_t frCrcLo = 0;
 uint16_t frCrc = 0;
@@ -186,10 +190,20 @@ unsigned long lastControlMs = 0;
 unsigned long lastDisplayMs = 0;
 bool displayOn = true;
 bool displayCleared = false;
-bool wasPcOnline = false;   // 上一帧的在线状态，用于“刚离线”时强制点亮一次
 bool dirty = false;
 unsigned long dirtyMs = 0;
-bool lastClient = false;
+// 蓝牙链路防抖状态（v3.3.2）：hasClient() 由真变假后先挂起 LINK_DEBOUNCE_MS，3 秒内恢复当作
+// 同一会话（不清校准/接管/预览/请求序号、不闪 OFFLINE），满 3 秒才置 linkUp=false 并结束会话。
+bool linkUp = false;
+bool linkDownPending = false;
+unsigned long linkDownAt = 0;
+// 防抖窗口内给显示用的“在线”快照：在链路断开那一刻冻结。窗口里 20 秒心跳可能恰好到期，
+// 不冻结的话 Mode 行/时钟/温度会先切 OFFLINE，链路又在 3 秒内恢复，就闪了一下。
+// 只影响显示判定，不影响控制（控制仍按 pcOnline()）。
+bool linkDownOnline = false;
+// 电脑暂停推送（#PAUSE 1）：控制层面等同 OFFLINE（不跑智能、不保留时间表接管），
+// 显示层面 Mode 行 PAUSE、蓝牙图标保留、不画时钟。只放内存，不写 NVS。
+bool pcPaused = false;
 
 // 按键消抖
 bool buttonStates[5] = {false, false, false, false, false};
@@ -258,9 +272,21 @@ bool isManualMode() {
   return cfg.slotCount == 0 || mode > cfg.slotCount;
 }
 
-// 电脑在线：本次上电后联系过，并且最近一次联系在 20 秒内。
+// 蓝牙链路在（含 3 秒防抖窗口内）：只给显示用，表示“蓝牙图标和会话还在”。
+bool pcLinked() {
+  return linkUp;
+}
+
+// 电脑在线：链路在、本次上电后联系过、没有暂停推送，并且最近一次联系在 20 秒内。
+// 20 秒心跳只用于“蓝牙还连着但电脑不再推送”；链路断开由 3 秒防抖判离线。
 bool pcOnline() {
-  return pcSeen && (millis() - lastContactMs) <= OFFLINE_MS;
+  return linkUp && pcSeen && !pcPaused && (millis() - lastContactMs) <= OFFLINE_MS;
+}
+
+// 显示用的在线判定：防抖窗口内冻结在链路断开那一刻的值，这样窗口里 20 秒心跳到期也不会
+// 提前把 Mode 行/时钟/温度切到 OFFLINE（21.5.1/21.6.3 要求四项只在满 3 秒时一起切换）。
+bool pcOnlineForDisplay() {
+  return linkDownPending ? linkDownOnline : pcOnline();
 }
 
 // 收到任何非空电脑行（#HELLO、命令、CPU/GPU）都算电脑联系；首次联系把 pcSeen 置真。
@@ -693,8 +719,11 @@ void sendState() {
   state += " offduty=";
   state += String((int)cfg.offDuty);
   // v3.3 追加字段：oled=屏幕开关；smaster/sstate=电脑下发的时间表状态（原样回显）；
+  // v3.3.2 追加 paused=1/0（#PAUSE 暂停推送，旧 PC 忽略这个可选字段）；pc=1 表示电脑在线。
   // 设备按键请求只在 2 秒窗口内出现：kact=<动作> kseq=<序号>，电脑按 kseq 去重。
-  state += " pc=1 oled=";
+  state += " pc=1 paused=";
+  state += pcPaused ? '1' : '0';
+  state += " oled=";
   state += displayOn ? '1' : '0';
   state += " smaster=";
   state += (schedMaster != 0) ? '1' : '0';
@@ -898,8 +927,8 @@ uint8_t manualModeIndex() {
   return m < 1 ? 1 : m;
 }
 
-// 进手动的起点：一律取当前实际输出，避免按键进手动时输出跳变。
-// 要在结束接管、换槽位表之前调用。
+// 进手动的起点：一律取当前实际输出，避免按键/电脑进手动时输出跳变。
+// 要在结束接管、换槽位表之前调用。（手动预览不用这个起点：v3.3.2 起取存储的 cfg.manualDuty。）
 uint8_t manualStartDuty() {
   return (uint8_t)constrain((int)lroundf(currentDuty), 0, 100);
 }
@@ -1001,12 +1030,13 @@ void cancelPreview() {
   if (wasActive) forceDisplay();
 }
 
-// 第一次短按：只进入预览，暂存值取当前实际输出（manualStartDuty 的起点规则）。
+// 第一次短按：只进入预览，暂存值取存储的手动基础 cfg.manualDuty（预设值），不用当前实际输出，
+// 所以从槽位/智能/时间表预览时不会先把实际输出当成起点。从其它模式切手动仍用当前输出。
 void enterPreview() {
   if (cal != 0) return;
   previewActive = true;
   previewDirty = false;
-  previewDuty = manualStartDuty();
+  previewDuty = cfg.manualDuty;
   previewDeadline = millis() + PREVIEW_TIMEOUT_MS;
   forceDisplay();
 }
@@ -1162,6 +1192,11 @@ void handleCommand(const String& raw) {
   arg.trim();
 
   if (cmd == "#MODE") {
+    // 暂停中控制层面等同 OFFLINE：电脑的 #MODE 一律拒收，避免暂停中被误发改写基础。
+    if (pcPaused) {
+      err("paused");
+      return;
+    }
     if (arg == "M" || arg == "m" || arg == "0") {
       lastContactMs = millis();
       enterManual();
@@ -1178,6 +1213,11 @@ void handleCommand(const String& raw) {
   }
 
   if (cmd == "#DUTY") {
+    // 暂停中不接收直控输出：暂停期间输出按离线规则保持，由 #PAUSE 0 后的对账重新下发。
+    if (pcPaused) {
+      err("paused");
+      return;
+    }
     long v = arg.toInt();
     if (v < 0 || v > 100) {
       err("duty");
@@ -1223,6 +1263,42 @@ void handleCommand(const String& raw) {
     displayCleared = false;
     forceDisplay();
     sendState();
+    return;
+  }
+
+  // 电脑暂停推送温度（协议 v4 v3.3.2 新增）：暂停不是断开，链路和蓝牙图标都保留。
+  // 控制层面等同 OFFLINE：不跑智能、不保留时间表接管、不画时钟、风速键按离线规则进 MANUAL；
+  // 显示层面把 Mode 行的 OFFLINE 换成 PAUSE。重复命令幂等，暂停期间其余电脑命令拒收。
+  if (cmd == "#PAUSE") {
+    int v = 0;
+    if (!parseDigits(arg, 0, 1, v)) {
+      err("pause");
+      return;
+    }
+    lastContactMs = millis();
+    if (v == 1) {
+      if (!pcPaused) {
+        pcPaused = true;
+        dropPreview();
+        offlineManual = false;
+        migrateToOffline();  // 按离线规则结束智能/时间表/校准；不强制点亮屏幕
+        updateControl(false);
+        forceDisplay();
+        sendState();
+      }
+    } else {
+      // 恢复：清暂停与离线保持，输出和基础由电脑按自己的状态重新下发（与重连对账同一条路径）。
+      // 暂停中开的预览一律丢弃：恢复后若让它在 5 秒到期时提交，就会把暂停期的设备端修改
+      // 当成新的设备请求发给电脑（kact=manual），违反“暂停期修改不同步、恢复时按电脑状态覆盖”。
+      dropPreview();
+      pcPaused = false;
+      offlineMode = false;
+      offlineHoldDuty = -1.0f;
+      offlineManual = false;
+      updateControl(false);
+      forceDisplay();
+      sendState();
+    }
     return;
   }
 
@@ -1329,6 +1405,11 @@ void handleCommand(const String& raw) {
   }
 
   if (cmd == "#BASE") {
+    // 暂停中不接收基础改写：恢复（#PAUSE 0）后由电脑重新下发。
+    if (pcPaused) {
+      err("paused");
+      return;
+    }
     int sp2 = arg.indexOf(' ');
     int gear = 0;
     int value = 0;
@@ -1355,6 +1436,11 @@ void handleCommand(const String& raw) {
   }
 
   if (cmd == "#SMART") {
+    // 暂停中控制层面等同 OFFLINE：不跑智能，拒收 #SMART，恢复后由电脑重新下发。
+    if (pcPaused) {
+      err("paused");
+      return;
+    }
     int v = 0;
     if (!parseDigits(arg, 0, 1, v)) {
       err("smart");
@@ -1380,6 +1466,11 @@ void handleCommand(const String& raw) {
   }
 
   if (cmd == "#SCHED") {
+    // 暂停中不保留时间表接管：拒收 #SCHED（含结束接管），恢复后由电脑重新下发。
+    if (pcPaused) {
+      err("paused");
+      return;
+    }
     bool end = (arg == "0");
     int flag = 0;
     int slotNo = 0;
@@ -1429,6 +1520,11 @@ void handleCommand(const String& raw) {
   }
 
   if (cmd == "#CAL") {
+    // 暂停中不接收校准：校准由电脑接管输出，与暂停（控制=OFFLINE）冲突。
+    if (pcPaused) {
+      err("paused");
+      return;
+    }
     int v = 0;
     if (!parseDigits(arg, 0, 2, v)) {
       err("cal");
@@ -1668,11 +1764,17 @@ void updateDisplay() {
   display.clearDisplay();
   display.setCursor(0, 0);
   display.print(F("Mode: "));
-  if (!pcOnline() && offlineManual) {
-    // 离线后被按键转过：一直显示 MANUAL，直到电脑重连
+  if (!pcLinked()) {
+    // 链路没连上：上电从未连接，或链路断开已满 3 秒（防抖窗口内 linkUp 仍为真，不闪 OFFLINE）
+    display.print(F("OFFLINE"));
+  } else if (!pcOnlineForDisplay() && offlineManual) {
+    // 离线（含暂停）后被按键转过：一直显示 MANUAL，直到电脑恢复在线
     display.print(F("MANUAL"));
-  } else if (!pcOnline() || !pcSeen) {
-    // 上电从未连接或满 20 秒离线
+  } else if (pcPaused) {
+    // 电脑暂停推送：控制等同 OFFLINE，但链路还在，Mode 行 PAUSE 且保留蓝牙图标
+    display.print(F("PAUSE"));
+  } else if (!pcOnlineForDisplay()) {
+    // 蓝牙还连着但满 20 秒没有电脑联系（防抖窗口内冻结在断开那一刻，不提前切）
     display.print(F("OFFLINE"));
   } else if (cal == 1) {
     display.print(F("CALIB"));
@@ -1733,12 +1835,12 @@ void updateDisplay() {
   // 没连接、满 20 秒离线或该路还没收到数据时显示 "  --"（与 %4.1f 同宽）。
   char cpuPart[8];
   char gpuPart[8];
-  if (pcOnline() && cpuValid) {
+  if (pcOnlineForDisplay() && cpuValid) {
     snprintf(cpuPart, sizeof(cpuPart), "%4.1f", cpuValue);
   } else {
     snprintf(cpuPart, sizeof(cpuPart), "  --");
   }
-  if (pcOnline() && gpuValid) {
+  if (pcOnlineForDisplay() && gpuValid) {
     snprintf(gpuPart, sizeof(gpuPart), "%4.1f", gpuValue);
   } else {
     snprintf(gpuPart, sizeof(gpuPart), "  --");
@@ -1750,11 +1852,13 @@ void updateDisplay() {
   display.println();
   display.print(F("       hi~ o(*^v^*)O"));
 
-  // 左下角：蓝牙（已连接时）+ 时间表时钟（离线不画；校准期间按“已让出”画）
-  if (SerialBT.hasClient()) {
+  // 左下角：蓝牙（链路在就画；3 秒防抖窗口内保留，满 3 秒与 OFFLINE 同时消失）+
+  // 时间表时钟（只按 pcOnlineForDisplay() 画：暂停与 3 秒离线自然不画，防抖窗口内冻结不提前消失；
+  // 校准期间按“已让出”画）
+  if (pcLinked()) {
     drawBluetoothIcon(1, 54);
   }
-  if (pcOnline()) {
+  if (pcOnlineForDisplay()) {
     drawClockIcon(9, 54, cal != 0 ? (uint8_t)SSTATE_YIELDED : schedState);
   }
 
@@ -1767,6 +1871,77 @@ void forceDisplay() {
 }
 
 // ===== 主流程 =====
+
+// 离线迁移：20 秒心跳超时、3 秒链路离线、#PAUSE 1 三处共用，每个离线周期只跑一次
+// （!pcOnline() && !offlineMode 才动作，不在每个 tick 重写保持值）。
+// 顺序固定为：记保持值 → 结束智能/时间表/校准 → pcDuty 落到 offDuty → 上报。
+void migrateToOffline() {
+  if (pcOnline() || offlineMode) return;
+  // 校准中的保持值取离线风速（它可能是 PC 测底噪时的 0%），其余取当时的实际输出。
+  offlineHoldDuty = (cal != 0) ? (float)cfg.offDuty : currentDuty;
+  offlineMode = true;
+  // 不清 offlineManual：若按键恰好落在“刚离线、迁移还没来得及跑”的窄窗口里，
+  // 那次按键已经把状态转成 MANUAL，不能被这次迁移覆盖回 OFFLINE。
+  direct = 0;
+  schedSmart = false;
+  schedSlot = 0;
+  schedDuty = 0;
+  cal = 0;
+  cpuValid = false;
+  gpuValid = false;
+  // 不清 hasLastT：温度显示已由 cpuValid/gpuValid 控制，保留离线前的曲线温度，
+  // 让重连后基础/时间表槽位直接按原温度出风，不会先掉到离线风速。
+  dropPreview();  // 预览中掉线：不提交，避免离线迁移后突然跳到暂存值
+  pcDuty = (float)cfg.offDuty;
+  forceDisplay();
+  // 让仍按 smart=1 跑的电脑尽快看到 smart=0，避免它继续下发的智能 #DUTY 被当成基础设置
+  sendState();
+}
+
+// 新会话（真正离线后重新上线，或上电首次连接）：整套会话状态重置。
+// 3 秒防抖窗口内的瞬断不会走到这里，所以不会误清校准/接管/预览/请求序号。
+void beginPcSession() {
+  binaryMode = false;
+  resetFrameParser();
+  rxLen = 0;
+  // 上一个会话留下的校准、智能和时间表接管一律清掉，回到基础；
+  // 电脑握手收到首帧 #STATE 后会按自己的开关和时间表重新下发。
+  // direct 在这里直接清零：endSched 只结束时间表接管，会保留智能，#MODE、#BASE 和按键靠它。
+  // 智能离线结束后的保持值不在这里清：lastContactMs 还没刷新，清了会让随后的
+  // updateControl(false) 从保持值掉向离线风速；改由 200 ms 节拍里“离线变在线”的边沿清。
+  cal = 0;
+  direct = 0;
+  endSched();
+  dropPreview();  // 上一个会话留下的预览不跨连接
+  reqAct = nullptr;  // 上个会话没发完的请求不跨连接重放（电脑按 kseq 去重；reqSeq 永不重置）
+  smartOffGuard = false;  // 新会话：#DUTY 保护由电脑重新下发 #SMART 决定
+  schedState = SSTATE_OFF;  // 时间表状态由电脑重新下发
+  schedMaster = 0;
+  pcPaused = false;  // 暂停只在电脑明确 #PAUSE 1 时成立，新会话从未暂停开始
+  offlineManual = false;
+  pcDuty = currentDuty;
+  updateControl(false);
+  forceDisplay();
+  sendState();
+}
+
+// 真正离线（链路断开满 LINK_DEBOUNCE_MS）：清暂停与离线手动标记，强制点亮屏幕，
+// 并按离线规则迁移一次。蓝牙图标/时钟/Mode 行 OFFLINE 都在这之后由 updateDisplay 一起切换。
+void endPcSession() {
+  pcPaused = false;
+  offlineManual = false;
+  binaryMode = false;
+  // 预览无条件丢弃：migrateToOffline() 在 offlineMode 已为 true（暂停中或已满 20 秒）时会提前返回，
+  // 不能指望它来清预览；否则断链满 3 秒后预览仍会到期提交，改基础、写 NVS，
+  // 且离线界面的 Fan 行还在显示暂存值，与实际输出不一致。
+  dropPreview();
+  // 断开/未连接时设备必须点亮屏幕（电脑端状态只在连接期间有效）
+  displayOn = true;
+  displayCleared = false;
+  migrateToOffline();
+  forceDisplay();
+}
+
 void setup() {
   Serial.begin(115200);
   SerialBT.begin(BT_NAME);
@@ -1834,41 +2009,37 @@ void loop() {
 
   // 必须先处理客户端连接/断开，再读数据；否则 PC 的 #HELLO 可能先于
   // 首次 hasClient 检测，导致随后又把 binaryMode 重置成 ASCII。
-  bool client = SerialBT.hasClient();
-  if (client && !lastClient) {
-    binaryMode = false;
-    resetFrameParser();
-    rxLen = 0;
-    // 新连接：上一个会话留下的校准、智能和时间表接管一律清掉，回到基础；
-    // 电脑握手收到首帧 #STATE 后会按自己的开关和时间表重新下发。
-    // direct 在这里直接清零：endSched 只结束时间表接管，会保留智能，#MODE、#BASE 和按键靠它。
-    // 智能离线结束后的保持值不在这里清：lastContactMs 还没刷新，清了会让随后的
-    // updateControl(false) 从保持值掉向离线风速；改由 200 ms 节拍里“离线变在线”的边沿清。
-    cal = 0;
-    direct = 0;
-    endSched();
-    dropPreview();  // 上一个会话留下的预览不跨连接
-    reqAct = nullptr;  // 上个会话没发完的请求不跨连接重放（电脑会按新会话序号去重）
-    smartOffGuard = false;  // 新会话：#DUTY 保护由电脑重新下发 #SMART 决定
-    schedState = SSTATE_OFF;  // 时间表状态由电脑重新下发
-    schedMaster = 0;
-    pcDuty = currentDuty;
-    updateControl(false);
-    forceDisplay();
-    sendState();
-  }
-  if (!client) {
-    binaryMode = false;
-    resetFrameParser();
-    // 断开/未连接时设备必须点亮屏幕（电脑端状态只在连接期间有效）
-    if (lastClient) {
-      dropPreview();  // 预览属于电脑会话：断链后不留在设备上、也不提交
-      displayOn = true;
-      displayCleared = false;
-      forceDisplay();
+  // v3.3.2：链路断开走 3 秒防抖。hasClient() 由真变假只复位半帧解析器，cal/direct/preview/
+  // binaryMode/请求序号全部保留；3 秒内恢复 = 同一会话（不闪 OFFLINE、不重发状态）；
+  // 满 3 秒才真正离线：linkUp=false + endPcSession() 一次性切换。
+  bool rawClient = SerialBT.hasClient();
+  if (rawClient) {
+    if (!linkUp) {
+      // 上电首次连接，或真正离线后的重新上线：只在“离线→上线”这个边界开新会话
+      linkUp = true;
+      beginPcSession();
+    }
+    linkDownPending = false;
+  } else if (linkUp) {
+    if (!linkDownPending) {
+      linkDownPending = true;
+      linkDownAt = now;
+      // 冻结显示用的在线快照（此刻的显示状态）；控制仍走 pcOnline()。
+      linkDownOnline = pcOnline();
+      resetFrameParser();
+      rxLen = 0;
+      // 防抖窗口可能正好撞上 20 秒心跳到期：先把“此刻实际输出”记成离线保持值，但不清任何会话状态。
+      // 3 秒内恢复就是同一会话（在线时保持值不参与输出，随后电脑对账的基础命令会清掉它）；
+      // 满 3 秒则由 endPcSession 的 migrateToOffline 沿用，窗口内不会先掉到离线风速。
+      if (!offlineMode && offlineHoldDuty < 0.0f) {
+        offlineHoldDuty = (cal != 0) ? (float)cfg.offDuty : currentDuty;
+      }
+    } else if ((now - linkDownAt) >= LINK_DEBOUNCE_MS) {
+      linkUp = false;
+      linkDownPending = false;
+      endPcSession();
     }
   }
-  lastClient = client;
 
   // 非阻塞行缓冲：蓝牙可能把一行拆成多个包，绝不能在 loop 里等换行。
   while (SerialBT.available()) {
@@ -1921,28 +2092,11 @@ void loop() {
   if ((now - lastRampMs) >= 200UL) {
     lastRampMs = now;
 
-    // 20 秒宽限期结束、从在线变离线：每个离线周期只迁移一次，不在每个 tick 重写保持值。
-    if (!pcOnline() && !offlineMode) {
-      // 校准中的保持值取离线风速（它可能是 PC 测底噪时的 0%），其余取当时的实际输出。
-      // 顺序固定为：记保持值 → 结束智能/时间表/校准 → pcDuty 落到 offDuty → 上报。
-      offlineHoldDuty = (cal != 0) ? (float)cfg.offDuty : currentDuty;
-      offlineMode = true;
-      // 不清 offlineManual：若按键恰好落在“已满 20 秒、迁移还没来得及跑”的窄窗口里，
-      // 那次按键已经把状态转成 MANUAL，不能被这次迁移覆盖回 OFFLINE。
-      direct = 0;
-      schedSmart = false;
-      schedSlot = 0;
-      schedDuty = 0;
-      cal = 0;
-      cpuValid = false;
-      gpuValid = false;
-      // 不清 hasLastT：温度显示已由 cpuValid/gpuValid 控制，保留离线前的曲线温度，
-      // 让重连后基础/时间表槽位直接按原温度出风，不会先掉到离线风速。
-      dropPreview();  // 预览中掉线：不提交，避免离线迁移后突然跳到暂存值
-      pcDuty = (float)cfg.offDuty;
-      forceDisplay();
-      // 让仍按 smart=1 跑的电脑尽快看到 smart=0，避免它继续下发的智能 #DUTY 被当成基础设置
-      sendState();
+    // 20 秒宽限期结束、从在线变离线：每个离线周期只迁移一次（migrateToOffline 内部判断）。
+    // 防抖窗口内（linkDownPending）先不迁移：蓝牙已经断了，这条 20 秒路径不该抢先清校准/接管/预览，
+    // 3 秒内恢复要能当作同一会话；窗口到期由 endPcSession() 统一迁移。
+    if (!pcOnline() && !linkDownPending) {
+      migrateToOffline();
     } else if (pcOnline() && offlineMode) {
       // 离线后电脑重新联系上：清保持值和离线手动标记，温度重新等电脑推送；
       // Mode 回到电脑下发的模式，由电脑重新对账。
@@ -1976,15 +2130,7 @@ void loop() {
   }
 
   if ((now - lastDisplayMs) >= DISPLAY_INTERVAL_MS) {
-    // 只在“刚离线”这一刻强制点亮一次，之后允许用户用模式键自己关屏；
-    // 连接期间以电脑端 #OLED 为准，重连时由电脑重新下发。
-    bool onlineNow = pcOnline();
-    if (wasPcOnline && !onlineNow) {
-      displayOn = true;
-      displayCleared = false;
-      forceDisplay();
-    }
-    wasPcOnline = onlineNow;
+    // 强制点亮已移到 endPcSession()：3 秒防抖窗口内不闪屏，满 3 秒才和 OFFLINE 一起切。
     lastDisplayMs = now;
     updateDisplay();
   }

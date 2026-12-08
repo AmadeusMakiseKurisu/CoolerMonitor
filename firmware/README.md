@@ -8,8 +8,43 @@ ESP32 Arduino 固件（Phase 1）：5 点曲线、动态槽位、手动挡位、
 ../README.md
 ```
 
-当前版本：`v3.3.0`（固件行为 v3.3 / 协议 v4），分支 `main`；需要搭配电脑端 v3.3.0。
-`v3.1.0` / `v3.2.0` 已打标签；`v3.3.0` 标签在发布阶段创建。刷写会复位 ESP32。
+当前版本：`v3.3.2`（固件行为 v3.3.2 / 协议 v4），分支 `main`；需要搭配电脑端 v3.3.2。
+`v3.1.0` / `v3.2.0` / `v3.3.0` / `v3.3.1` 已打标签；`v3.3.2` 标签在发布阶段创建。刷写会复位 ESP32。
+
+## v3.3.2 变更
+
+### 3 秒蓝牙链路防抖（离线判定）
+
+- 触发：`SerialBT.hasClient()` 由真变假后开始计时，满 `LINK_DEBOUNCE_MS = 3000` 才判离线。
+- 3 秒内链路恢复 = **同一会话**：不清校准、不结束时间表接管、不丢预览、不清请求序号；不闪蓝牙图标/OFFLINE，也不重发状态。
+- 满 3 秒一次性同时切换四项：强制点亮屏幕、隐藏蓝牙图标、隐藏时钟、Mode 行 `OFFLINE`；并按离线规则结束智能与时间表接管（`migrateToOffline()`）。
+- 20 秒心跳超时保留，只用于「蓝牙还连着但电脑不再推送」；暂停由 `#PAUSE` 单独标识，不再依赖该超时。
+- 新连接初始化（清 `cal`/`direct`/SCHED/预览/请求）从 `client && !lastClient` 挪到「防抖满 3 秒真正离线 → 再上线」的边界（`beginPcSession()`）；满 3 秒的收尾在 `endPcSession()`（清 `pcPaused`/`offlineManual`、`binaryMode=false`、强制点亮、按离线迁移）。
+- 链路断开那一刻只复位半帧解析器与行缓冲（`resetFrameParser()`、`rxLen=0`），不清 `binaryMode`/`cal`/`direct`/预览，所以防抖窗口内重连是同一会话。
+- 防抖窗口内 20 秒心跳迁移不跑：`linkDownPending` 时跳过 `migrateToOffline()`，避免“蓝牙刚断、心跳恰好到期”把校准/接管/预览提前清掉。窗口入口只额外记下「此刻实际输出」作离线保持值，窗口内不会先掉到离线风速。
+- 显示判定在窗口内冻结：`pcOnlineForDisplay()` 用断开那一刻的在线快照，Mode 行/时钟/温度行不会因为窗口内 20 秒心跳到期而提前切 `OFFLINE`，四项显示只在满 3 秒时一起切换（控制仍按 `pcOnline()`）。
+- `reqSeq` 永不重置：本次上电内单调递增，防抖窗口内重连也不重置。
+
+### 暂停推送 `#PAUSE 1` / `#PAUSE 0`（协议 v4 新增命令）
+
+- `#PAUSE 1`：设备置 `pcPaused`。控制层面等同 OFFLINE（不跑智能、不保留时间表接管、不画时钟、温度行 `--`）；显示层面 Mode 行 `PAUSE`、蓝牙图标保留（链路还在）；**不强制点亮屏幕**。
+- 暂停中风速键按离线规则进 `MANUAL`（预览起点仍是 `cfg.manualDuty`，长按 0/100 同样走离线规则）；设备端修改只留在设备上，等电脑恢复时再按自己的状态覆盖。
+- 暂停中下列命令一律拒收并回 `#ERR paused`：`#DUTY`、`#MODE`、`#BASE`、`#SMART`、`#SCHED`、`#CAL`；`#PAUSE`、`#OLED`、`#SSTATE`、`#GET`、`#PING`、`#FREQ` 仍可接收。
+- `#PAUSE 0`：先丢弃暂停中未提交的预览（否则它会在恢复后到期提交、把暂停期的设备端修改当成新的设备请求上报），再清 `pcPaused`、离线保持值与 `offlineManual`；输出/基础由电脑按自己的状态重新下发（与重连对账同一条路径）。
+- 蓝牙真正断开（满 3 秒）时清 `pcPaused`，Mode 行回到 `OFFLINE`。两条命令重复发送幂等。
+- `endPcSession()` 无条件 `dropPreview()`：暂停中或已满 20 秒时离线迁移会提前返回，不能靠它清预览；否则断链满 3 秒后预览仍会到期提交（改基础、写 NVS，且离线界面 Fan 行还显示暂存值）。
+- `pcPaused` 只在 RAM，不写 NVS；重启后从未暂停开始。
+
+### 手动预览起点
+
+- `enterPreview()` 的暂存值改取存储的手动基础 `cfg.manualDuty`（预设值），不再用当前实际输出；预览中的 +/− 与 5 秒的取消/提交规则不变。
+- 从其它模式切手动（模式键、`#MODE` M、末位槽位切手动）仍用当前实际输出，避免输出跳变。
+
+### 协议与体积
+
+- `#STATE` 在 `pc=1` 后追加可选字段 `paused=0/1`，其余字段与顺序不变；旧 PC 按 `key=value` 解析，忽略未知字段。
+- `#HELLO 4` / `PROTO_VERSION=4` 不变；NVS `cfg` 结构、`CFG_MAGIC=0x434C5231`、`CFG_VERSION=1` 不变。
+- 二进制帧格式 `FRAME_VER=1` 不变；`#STATE` 最坏行长由 572 B 增至 581 B（+9 B），仍远小于设备收帧缓冲 768 B 与电脑端 1024 B。
 
 ## v3.3.0 变更
 
@@ -34,7 +69,7 @@ ESP32 Arduino 固件（Phase 1）：5 点曲线、动态槽位、手动挡位、
 ### 手动预览（5 秒状态机）
 
 - 风速短按第一下只进入预览：`Mode: MANUAL`、Fan 行星标 250 ms 闪烁；**不改基础、不改 PWM 输出**。
-- 预览中 +/− 只改暂存手动值（按 5 的倍数对齐，起点取当前实际输出），每次按键重置 5 秒；输出仍不变。
+- 预览中 +/− 只改暂存手动值（按 5 的倍数对齐，起点取存储的手动基础 `cfg.manualDuty`，v3.3.2 起），每次按键重置 5 秒；输出仍不变。
 - 5 秒无修改：取消预览，回原模式（不结束 SCHED、不改基础）。
 - 5 秒有修改：提交为手动基础（`mode=M`、`man=暂存值`、`gear=0`、`src=k`）；智能开着时保留智能，由智能在新基础上继续；离线提交同时置 `offlineManual`。
 - 风速长按（除校准、SCHED 外）：立即 0/100 并关闭智能（本地退出直控 + 向电脑发 `kact=smart_off` 请求，由电脑持久化 `Smart.Enabled=false`）。
@@ -46,7 +81,7 @@ ESP32 Arduino 固件（Phase 1）：5 点曲线、动态槽位、手动挡位、
 请求类按键只发请求、不先改电脑侧状态；电脑处理后用 `#SMART` / `#SCHED` / `#SSTATE` 回下发。
 
 - `#STATE` 在请求窗口（2 秒，每 250 ms 重发）内附带 `kact=<动作> kseq=<序号>`（电脑端也兼容等价的 `req=<动作>:<序号>`）。
-- `kseq` 在本次上电内单调递增（从 1 开始，不回绕到 0），**电脑必须按 `kseq` 去重**；重连后按新会话的序号重新计。
+- `kseq` 在本次上电内单调递增（从 1 开始，不回绕到 0），**电脑必须按 `kseq` 去重**；`reqSeq` 永不重置，3 秒防抖窗口内重连也沿用同一序号。
 - `kact` 取值：
 
 | kact | 触发 | 含义 |
@@ -66,26 +101,28 @@ ESP32 Arduino 固件（Phase 1）：5 点曲线、动态槽位、手动挡位、
 
 - 删除 `Frequency:` 行，布局：`Mode:` / 空行 / `Fan: … *` / `CPU: … GPU: …` / 空行 / `hi~`，左下角图标。
 - 左下角两个 9×9 槽位：蓝牙 x=0..8（实际 7×9 图居中，左右各 1px 空，y=54）和时间表时钟 x=9..17（y=54）。
-- 时钟三显一隐（只按电脑下发的 `sstate` 画，设备不推断）：`off` 不画、`idle` 轮廓、`active` 实心、`yielded` 轮廓+暂停条；离线/校准不画，预览保留。
+- 时钟三显一隐（只按电脑下发的 `sstate` 画，设备不推断）：`off` 不画、`idle` 轮廓、`active` 实心、`yielded` 轮廓+暂停条；离线/暂停不画（v3.3.2 起按 `pcOnlineForDisplay()` 绘制：3 秒防抖窗口内冻结在断开那一刻、不提前消失），预览保留。校准期间沿用 v3.3.1 的代码行为，仍按 `yielded`（轮廓+暂停条）画，与计划 20.9.3「校准隐藏时钟」不一致，待确认；v3.3.2 未改这个行为。
 - Mode 行在 SCHED 接管中显示实际目标：槽位 `2/3 BALANCED`、固定风速/挡位目标 `GEAR`；`+` 表示该时段 ssmart。非接管时 `+` 表示全局智能。
-- 预览显示 `MANUAL` + 星标；离线 `OFFLINE`/`MANUAL`、校准 `CALIB`/`AMBIENT` 优先。
+- Mode 行判定顺序（v3.3.2）：链路不在 → `OFFLINE`；离线后被按键转过 → `MANUAL`；暂停推送 → `PAUSE`；20 秒无联系 → `OFFLINE`；校准 `CALIB`/`AMBIENT`；预览 `MANUAL`（带星标）；SCHED 目标；其余基础。
+- 蓝牙图标在 `pcLinked()` 时绘制：满 3 秒判离线时与 OFFLINE、时钟一起消失，防抖窗口内不闪。
 - 校准进入时强制点亮；校准结束后不自行恢复，由电脑重新下发 `#OLED`。
-- 断开/未连接时设备强制点亮；连接期间按电脑 `#OLED` 状态。
+- 断开满 3 秒由 `endPcSession()` 强制点亮一次；连接期间按电脑 `#OLED` 状态。
 
 ### 协议
 
 - `#HELLO` 应答升为 **`#HELLO 4`**；二进制帧格式与 `FRAME_VER=1` 不变。
-- `#STATE` 原有字段与顺序不变，末尾追加：`oled=0/1`、`smaster=0/1`、`sstate=off|idle|active|yielded`；仅请求窗口内追加 `kact`/`kseq`。
+- `#STATE` 原有字段与顺序不变，末尾追加：`paused=0/1`（v3.3.2，`pc=1` 之后）、`oled=0/1`、`smaster=0/1`、`sstate=off|idle|active|yielded`；仅请求窗口内追加 `kact`/`kseq`。
 - 新增电脑→设备命令：
 
 | 指令 | 含义 |
 |---|---|
 | `#OLED 0/1` | 设置屏幕开关；非法参数回 `#ERR oled`；校准中忽略 `#OLED 0` |
+| `#PAUSE 0/1` | 暂停/恢复推送（v3.3.2）；参数非 0/1 回 `#ERR pause`（完全不带参数时按未知命令回 `#ERR cmd`）；控制等同 OFFLINE、Mode 行 `PAUSE`、蓝牙图标保留；暂停中 `#DUTY`/`#MODE`/`#BASE`/`#SMART`/`#SCHED`/`#CAL` 回 `#ERR paused` |
 | `#SSTATE <off\|idle\|active\|yielded> [0\|1]` | 下发时间表状态（第二参数是总开关）；也接受 `sstate=active smaster=1`、`#SCHEDSTATE`、`state=`/`master=` 写法 |
 
 - `#STATE smaster/sstate` 只是对最近一次 `#SSTATE` 的**回显**，权威值在电脑侧；连接建立时设备把它们清为 `off/0`，电脑需在握手后重新下发。
 - `#SMART 1/0`、`#SCHED sN|dN flag` 格式不变；`#STATE smart` 只在 `direct==1` 为 1。
-- NVS `cfg` 结构、`CFG_MAGIC=0x434C5231`、`CFG_VERSION=1`、键 `cfg`/`gear` 全部不变；OLED/预览/smaster/sstate 只在 RAM。
+- NVS `cfg` 结构、`CFG_MAGIC=0x434C5231`、`CFG_VERSION=1`、键 `cfg`/`gear` 全部不变；OLED/预览/smaster/sstate/pcPaused 只在 RAM。
 
 ### 频率
 
@@ -131,4 +168,4 @@ CoolerMonitorFirmware/CoolerMonitorFirmware.ino
 
 PC 运行走蓝牙 COM7；刷写会复位 ESP32，PC 端会自动重连，重连前风扇可能短暂落到离线风速 30%。
 
-编译产物核对：app 区上限 1,310,720 B（1.25 MB），v3.3.0 实际待刷写的 `CoolerMonitorFirmware.ino.bin` 为 1,148,240 B（87.6%）。Arduino 编译输出里的 `Sketch uses 1,141,673 bytes` 是代码段统计值，不是 app0 镜像大小；体积核对与刷写都以 build 目录的 .bin 为准。
+编译产物核对：app 区上限 1,310,720 B（1.25 MB），v3.3.2 本地编译得到的 `CoolerMonitorFirmware.ino.bin` 为 1,148,688 B（87.6%；同一源码换一个 build 目录会因对齐有十几字节浮动）。Arduino 编译输出里的 `Sketch uses 1,142,117 bytes` 是代码段统计值，不是 app0 镜像大小；体积核对与刷写都以 build 目录的 .bin 为准。
