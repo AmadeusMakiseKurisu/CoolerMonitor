@@ -30,8 +30,10 @@ public static class SmartStrategyInfo
 }
 
 /// <summary>
-/// 智能调节设置。全局的一份和每个时间表时段自己的一份都是这个类型，随 profiles.json（v3）持久化；
-/// PC 算出的占空比经 #DUTY 直控下发，设备立即执行，升降速只由 PC 端的限额约束。
+/// 智能调节的全局策略（v4）：目标温度、策略、迟滞、过滤、升降速率、噪音偏好和全局开关。
+/// 学习状态不再随这份配置持久化，而是按基础身份（ProfileId / GearId / manual）存在
+/// <see cref="CurveLibrary.LearningStates"/> 里；<see cref="LearningOffsetPercent"/> 只是运行时
+/// 合成出来的当前基础偏移，JSON 不保存。PC 算出的占空比经 #DUTY 直控下发，升降速只由 PC 端限额约束。
 /// </summary>
 public sealed class SmartControlSettings : INotifyPropertyChanged
 {
@@ -52,7 +54,7 @@ public sealed class SmartControlSettings : INotifyPropertyChanged
     private double _learningOffsetPercent;
     private bool _noiseAwareEnabled = true;
 
-    /// <summary>全局智能开关：开启后 PC 在设备当前的基础之上按温控结果持续下发 #DUTY。时段配置里的这一位不用，开关看 ScheduleEntry.SmartEnabled。</summary>
+    /// <summary>全局智能开关：开启后 PC 在设备当前的基础之上按温控结果持续下发 #DUTY。时段只保留三态覆盖。</summary>
     public bool Enabled
     {
         get => _enabled;
@@ -113,7 +115,7 @@ public sealed class SmartControlSettings : INotifyPropertyChanged
         set => Set(ref _maxFallPercentPerSecond, Math.Clamp(value, 1, 30));
     }
 
-    /// <summary>是否累计学习偏移（±10% 占空比）。</summary>
+    /// <summary>全局学习开关：是否累计学习偏移（±10% 占空比）。仍随全局策略持久化。</summary>
     public bool LearningEnabled
     {
         get => _learningEnabled;
@@ -126,7 +128,12 @@ public sealed class SmartControlSettings : INotifyPropertyChanged
         }
     }
 
-    /// <summary>学习偏移（占空比百分点），限制在 ±10。</summary>
+    /// <summary>
+    /// 当前基础的学习偏移（占空比百分点），限制在 ±10。
+    /// v4 起只作为运行时合成值：持久化在 CurveLibrary.LearningStates（按槽位位置/GearId/manual），
+    /// 这里不写进 profiles.json，避免全局策略再夹带一份学习状态。
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
     public double LearningOffsetPercent
     {
         get => _learningOffsetPercent;
@@ -178,8 +185,8 @@ public sealed class SmartControlSettings : INotifyPropertyChanged
         }
     }
 
-    /// <summary>深拷贝全部持久化字段：时间表条目首次开启智能时用它复制一份全局设置，之后两者互不影响。</summary>
-    public SmartControlSettings Clone()
+    /// <summary>深拷贝全局策略字段（不含学习偏移）：基础覆盖合成时用它做基底。</summary>
+    public SmartControlSettings ClonePolicy()
     {
         return new SmartControlSettings
         {
@@ -191,7 +198,6 @@ public sealed class SmartControlSettings : INotifyPropertyChanged
             MaxRisePercentPerSecond = _maxRisePercentPerSecond,
             MaxFallPercentPerSecond = _maxFallPercentPerSecond,
             LearningEnabled = _learningEnabled,
-            LearningOffsetPercent = _learningOffsetPercent,
             NoiseAwareEnabled = _noiseAwareEnabled
         };
     }

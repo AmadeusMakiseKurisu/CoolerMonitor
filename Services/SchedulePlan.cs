@@ -143,14 +143,17 @@ public sealed class SchedulePlanGroup
 
     public string TargetKey => Entry.Target;
 
-    public bool SmartEnabled => Entry.SmartEnabled;
+    /// <summary>该时段的智能三态（继承/强制开/强制关）；有效开关还要看全局 Smart.Enabled。</summary>
+    public ScheduleSmartMode SmartMode => Entry.SmartMode;
+
+    public string SmartModeText => ScheduleSmartInfo.DisplayName(Entry.SmartMode);
 
     /// <summary>不带槽位/挡位名称的通用目标描述（界面可再用 CurveLibrary 换成带名称的版本）。</summary>
     public string TargetText => ScheduleTarget.Describe(Entry.Target, null);
 
-    /// <summary>“工作日 08:00 – 18:00 → 槽位 1（智能开）”。</summary>
+    /// <summary>“工作日 08:00 – 18:00 → 槽位 1（智能强制开）”。</summary>
     public string SummaryText =>
-        $"{DaysText} {WindowText} → {TargetText}{(SmartEnabled ? "（智能开）" : string.Empty)}";
+        $"{DaysText} {WindowText} → {TargetText}{ScheduleSmartInfo.PlanSuffix(Entry.SmartMode)}";
 }
 
 /// <summary>单条时间表条目在计划里的统计。</summary>
@@ -584,7 +587,7 @@ public static class SchedulePlan
               .Append(entry.EndText)
               .Append(',')
               .Append(entry.Target)
-              .Append(entry.SmartEnabled ? '1' : '0');
+              .Append((int)entry.SmartMode);
         }
 
         return sb.ToString();

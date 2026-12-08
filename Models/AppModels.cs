@@ -144,6 +144,25 @@ public sealed class AppSettings
     public bool SmartSpeedAnimation { get; set; } = true;
 
     /// <summary>
+    /// 设备 OLED 显示开关（v3.3.0）：持久化到 config.json，程序启动默认点亮；
+    /// 连接期间按这里的状态下发给设备，断开/未连接时设备自己点亮，校准期间强制点亮。
+    /// 旧配置没有这个键时反序列化保持默认 true。
+    /// </summary>
+    public bool OledDisplayEnabled { get; set; } = true;
+
+    /// <summary>
+    /// PWM 频率（kHz，协议 v4 只允许 21–28）。持久化到 config.json，连接建立后按它和设备对账并写回设备；
+    /// 旧配置没有这个键时默认 25.0 kHz。设备上的 #STATE freq 只用于内部同步，不再用 Hz 编辑。
+    /// </summary>
+    public double PwmFrequencyKilohertz { get; set; } = 25.0;
+
+    /// <summary>
+    /// 电脑最后一次成功下发的基础指令（"#MODE 2" / "#MODE M" / "#BASE 3 60"）。重连/重启后按它恢复电脑端基础
+    /// （20.2：不采纳设备离线时的修改）；空表示没有可恢复的基础。设备端风速长按 0/100 后清空。
+    /// </summary>
+    public string LastComputerBaseCommand { get; set; } = string.Empty;
+
+    /// <summary>
     /// 时间表“本时段已让出”的键："{entry.Id}|{windowStart:yyyyMMddHHmm}"。
     /// 随 config.json 持久化（v3.2.0）；同一个窗口重启后仍不接管，下一窗口照常。
     /// </summary>

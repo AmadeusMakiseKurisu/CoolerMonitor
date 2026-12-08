@@ -6,73 +6,20 @@ namespace CoolerMonitor.Services;
 public sealed record ScheduleOccurrence(ScheduleEntry Entry, DateTime Start, DateTime End)
 {
     /// <summary>
-    /// 用于判断“同一窗口只应用一次”的稳定键；把目标/结束时间/星期/该时段的智能开关也纳入，
+    /// 用于判断“同一窗口只应用一次”的稳定键；把目标/结束时间/星期/该时段的智能三态也纳入，
     /// 这样编辑当前生效时段的字段后能立即重新下发，而不是继续沿用旧目标。
     /// </summary>
     public string Key => string.Create(
         CultureInfo.InvariantCulture,
-        $"{Entry.Id}|{Start:yyyyMMddHHmm}|{End:yyyyMMddHHmm}|{Entry.Target}|{Entry.DaysText}|{Entry.SmartEnabled}");
+        $"{Entry.Id}|{Start:yyyyMMddHHmm}|{End:yyyyMMddHHmm}|{Entry.Target}|{Entry.DaysText}|{(int)Entry.SmartMode}");
 }
 
-/// <summary>时间表计算：活动窗口、下一次生效时间。跨午夜窗口按前一天开始计算。</summary>
+/// <summary>
+/// 时间表的时间格式化辅助。活动窗口/下一时段统一由 <see cref="SchedulePlan"/> 计算，
+/// 这里的旧 GetActive/GetNext 已删除，避免两套算法不一致。
+/// </summary>
 public static class ScheduleService
 {
-    /// <summary>返回 now 所处窗口；重叠时选择最近开始的那条。目标已被删除的条目不会执行，跳过。</summary>
-    public static ScheduleOccurrence? GetActive(IEnumerable<ScheduleEntry> entries, DateTime now)
-    {
-        ScheduleOccurrence? best = null;
-        foreach (ScheduleEntry entry in entries)
-        {
-            if (!entry.Enabled || entry.TargetMissing)
-            {
-                continue;
-            }
-
-            if (!entry.TryGetActiveWindow(now, out DateTime start, out DateTime end))
-            {
-                continue;
-            }
-
-            if (best is null || start > best.Start)
-            {
-                best = new ScheduleOccurrence(entry, start, end);
-            }
-        }
-
-        return best;
-    }
-
-    /// <summary>返回未来 8 天内最近的一次开始；没有可用条目时返回 null。</summary>
-    public static ScheduleOccurrence? GetNext(IEnumerable<ScheduleEntry> entries, DateTime now)
-    {
-        ScheduleOccurrence? best = null;
-        foreach (ScheduleEntry entry in entries)
-        {
-            if (!entry.Enabled || entry.TargetMissing)
-            {
-                continue;
-            }
-
-            DateTime? start = entry.GetNextStart(now);
-            if (start is null)
-            {
-                continue;
-            }
-
-            if (!entry.TryGetWindowForStart(start.Value, out DateTime end))
-            {
-                continue;
-            }
-
-            if (best is null || start.Value < best.Start)
-            {
-                best = new ScheduleOccurrence(entry, start.Value, end);
-            }
-        }
-
-        return best;
-    }
-
     /// <summary>“明天 08:00”这样的紧凑时间描述。</summary>
     public static string FormatRelative(DateTime target, DateTime now)
     {

@@ -389,6 +389,12 @@ public sealed class GearProfile : INotifyPropertyChanged
     private int _dutyPercent;
     private bool _deleteArmed;
 
+    /// <summary>
+    /// 稳定身份：v4 起挡位按 Id 归属学习状态/基础覆盖；拖动重排只改 No，不改 Id。
+    /// v3 迁移时按原序号生成 legacy-gear-{No}。
+    /// </summary>
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+
     public GearProfile()
     {
     }
@@ -517,9 +523,78 @@ public sealed class SlotAssignment
     public SlotAssignment Clone() => new(ProfileId, Name);
 }
 
+/// <summary>
+/// 基础身份键（v4）：学习状态和基础覆盖共用同一套键。
+/// 槽位按位置（s:序号）归属——槽位是设备模式顺序上的独立基础，绑定同一条曲线的两个槽位
+/// 各自有目标覆盖与学习偏移；挡位按稳定 GearId（拖动重排不变）；手动固定为 manual。
+/// </summary>
+public static class SmartBaseKey
+{
+    public const string Manual = "manual";
+
+    /// <summary>槽位基础键：按位置（1 起），与设备模式顺序一致。</summary>
+    public static string ForSlot(int slotNumber) =>
+        slotNumber < 1 ? string.Empty : "s:" + slotNumber.ToString(CultureInfo.InvariantCulture);
+
+    public static string ForGear(string? gearId) =>
+        string.IsNullOrWhiteSpace(gearId) ? string.Empty : "g:" + gearId;
+
+    public static bool IsValid(string? key) =>
+        !string.IsNullOrWhiteSpace(key) &&
+        (string.Equals(key, Manual, StringComparison.OrdinalIgnoreCase) ||
+         key.StartsWith("s:", StringComparison.OrdinalIgnoreCase) ||
+         key.StartsWith("g:", StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>智能页“基础覆盖”下拉框的选项：Key 是基础身份键，Display 是槽位/挡位/手动描述。</summary>
+public sealed record SmartBaseOption(string Key, string Display);
+
+/// <summary>
+/// 基础覆盖（v4）：只覆盖目标温度和策略，其余策略继承全局；两个字段都为空表示完全跟随全局。
+/// 不设独立的智能开关，开关只由全局 Smart.Enabled 和时间表三态决定。
+/// </summary>
+public sealed class BaseOverride
+{
+    public string Key { get; set; } = string.Empty;
+
+    /// <summary>null = 跟随全局；否则 40–95°C。</summary>
+    public int? TargetTemperatureC { get; set; }
+
+    /// <summary>null = 跟随全局。</summary>
+    public SmartStrategy? Strategy { get; set; }
+
+    [JsonIgnore]
+    public bool FollowsGlobal => !TargetTemperatureC.HasValue && !Strategy.HasValue;
+
+    public BaseOverride Clone() => new()
+    {
+        Key = Key,
+        TargetTemperatureC = TargetTemperatureC,
+        Strategy = Strategy
+    };
+}
+
+/// <summary>
+/// 基础学习状态（v4）：按基础身份持久化学习偏移，替代 v3 夹在全局/时段配置里的 +10/−10。
+/// </summary>
+public sealed class BaseLearningState
+{
+    public string Key { get; set; } = string.Empty;
+
+    /// <summary>学习偏移（占空比百分点），限制在 ±10。</summary>
+    public double OffsetPercent { get; set; }
+
+    public BaseLearningState Clone() => new()
+    {
+        Key = Key,
+        OffsetPercent = OffsetPercent
+    };
+}
+
 public sealed class CurveLibrary
 {
-    public const int CurrentVersion = 3;
+    /// <summary>v4：全局策略 + 按基础的学习状态/覆盖 + 时间表三态。</summary>
+    public const int CurrentVersion = 4;
 
     public int Version { get; set; } = CurrentVersion;
 
@@ -530,8 +605,14 @@ public sealed class CurveLibrary
     /// <summary>手动挡位表，独立于自动槽位。</summary>
     public ObservableCollection<GearProfile> Gears { get; set; } = [];
 
-    /// <summary>智能调节设置（PC 端计算，v2 新增）。</summary>
+    /// <summary>智能调节的全局策略（PC 端计算）。</summary>
     public SmartControlSettings Smart { get; set; } = new();
+
+    /// <summary>基础覆盖（v4）：按槽位位置 / GearId / manual 归属，只含目标温度 + 策略。</summary>
+    public ObservableCollection<BaseOverride> BaseOverrides { get; set; } = [];
+
+    /// <summary>基础学习状态（v4）：按槽位位置 / GearId / manual 归属。</summary>
+    public ObservableCollection<BaseLearningState> LearningStates { get; set; } = [];
 
     /// <summary>时间表条目（v2 新增）；到点由 PC 下发 #SCHED 接管。</summary>
     public ObservableCollection<ScheduleEntry> Schedules { get; set; } = [];
@@ -560,6 +641,195 @@ public sealed class CurveLibrary
         return null;
     }
 
+    /// <summary>槽位按位置取身份键；越界返回 null。绑定的曲线换了不影响该槽位自己的覆盖/学习。</summary>
+    public string? GetSlotBaseKey(int slotNumber) =>
+        slotNumber >= 1 && slotNumber <= Slots.Count ? SmartBaseKey.ForSlot(slotNumber) : null;
+
+    /// <summary>挡位按稳定 Id 取身份键；序号越界时返回 null。</summary>
+    public string? GetGearBaseKey(int gearNo)
+    {
+        GearProfile? gear = Gears.FirstOrDefault(g => g.No == gearNo);
+        return gear is null ? null : SmartBaseKey.ForGear(gear.Id);
+    }
+
+    public BaseOverride? GetBaseOverride(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return null;
+        }
+
+        return BaseOverrides.FirstOrDefault(o => string.Equals(o.Key, key, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// 写基础覆盖：目标温度/策略传 null 表示跟随全局；两者都为 null 等价于清除该基础覆盖。
+    /// 基础覆盖不包含智能开关，智能开关只由全局 Smart.Enabled 和时间表三态决定。
+    /// </summary>
+    public void SetBaseOverride(string? key, int? targetTemperatureC, SmartStrategy? strategy)
+    {
+        if (string.IsNullOrWhiteSpace(key) || !IsKnownBaseKey(key))
+        {
+            return;
+        }
+
+        int? target = targetTemperatureC is int value && value > 0
+            ? Math.Clamp(value, SmartControlSettings.MinTargetC, SmartControlSettings.MaxTargetC)
+            : null;
+        SmartStrategy? normalizedStrategy = strategy is { } s && Enum.IsDefined(s) ? s : null;
+        BaseOverride? existing = GetBaseOverride(key);
+        if (!target.HasValue && !normalizedStrategy.HasValue)
+        {
+            if (existing is not null)
+            {
+                BaseOverrides.Remove(existing);
+            }
+
+            return;
+        }
+
+        if (existing is null)
+        {
+            BaseOverrides.Add(new BaseOverride
+            {
+                Key = key,
+                TargetTemperatureC = target,
+                Strategy = normalizedStrategy
+            });
+            return;
+        }
+
+        existing.TargetTemperatureC = target;
+        existing.Strategy = normalizedStrategy;
+    }
+
+    /// <summary>清除某个基础的目标/策略覆盖，恢复完全跟随全局。</summary>
+    public void ClearBaseOverride(string? key)
+    {
+        BaseOverride? existing = GetBaseOverride(key);
+        if (existing is not null)
+        {
+            BaseOverrides.Remove(existing);
+        }
+    }
+
+    public BaseLearningState? GetLearningState(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return null;
+        }
+
+        return LearningStates.FirstOrDefault(s => string.Equals(s.Key, key, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public double GetLearningOffset(string? key) => GetLearningState(key)?.OffsetPercent ?? 0;
+
+    /// <summary>写回当前基础的学习偏移；key 为空时忽略（保持从 0 开始，不往全局策略里塞）。</summary>
+    public void SetLearningOffset(string? key, double offset)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return;
+        }
+
+        double clamped = Math.Round(
+            Math.Clamp(offset, -SmartControlSettings.MaxLearningOffset, SmartControlSettings.MaxLearningOffset),
+            2);
+        BaseLearningState? state = GetLearningState(key);
+        if (state is null)
+        {
+            LearningStates.Add(new BaseLearningState { Key = key, OffsetPercent = clamped });
+            return;
+        }
+
+        state.OffsetPercent = clamped;
+    }
+
+    /// <summary>清零某个基础的学习偏移：编辑曲线/挡位、复制基础、用户点“清零”时用。</summary>
+    public void ResetLearning(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return;
+        }
+
+        BaseLearningState? state = GetLearningState(key);
+        if (state is not null)
+        {
+            state.OffsetPercent = 0;
+        }
+    }
+
+    /// <summary>
+    /// 合成某一基础的有效智能策略：全局策略为基底 → 基础覆盖（目标/策略）→ 该基础的学习偏移。
+    /// 时间表三态只负责开关，不改变这里的目标/策略；结果是一份运行时副本，改动不会写回全局。
+    /// </summary>
+    public SmartControlSettings BuildEffectiveSmart(string? baseKey)
+    {
+        SmartControlSettings effective = Smart.ClonePolicy();
+        BaseOverride? overrides = GetBaseOverride(baseKey);
+        if (overrides is not null)
+        {
+            if (overrides.TargetTemperatureC is int target)
+            {
+                effective.TargetTemperatureC = target;
+            }
+
+            if (overrides.Strategy is SmartStrategy strategy)
+            {
+                effective.Strategy = strategy;
+            }
+        }
+
+        effective.LearningOffsetPercent = GetLearningOffset(baseKey);
+        return effective;
+    }
+
+    /// <summary>
+    /// 曲线点被改后重置所有绑定到这条曲线的槽位的学习偏移（槽位身份按位置，所以按绑定关系找）。
+    /// 同一曲线被多个槽位使用时，这些槽位各自的学习都作废——它们的基准曲线一起变了。
+    /// </summary>
+    public void ResetLearningForProfileCurve(string? profileId)
+    {
+        if (string.IsNullOrWhiteSpace(profileId))
+        {
+            return;
+        }
+
+        for (int i = 0; i < Slots.Count; i++)
+        {
+            if (string.Equals(Slots[i].ProfileId, profileId, StringComparison.OrdinalIgnoreCase))
+            {
+                ResetLearning(SmartBaseKey.ForSlot(i + 1));
+            }
+        }
+    }
+
+    /// <summary>基础身份键是否仍有对应的槽位/挡位；manual 永远有效。</summary>
+    private bool IsKnownBaseKey(string key)
+    {
+        if (string.Equals(key, SmartBaseKey.Manual, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (key.StartsWith("s:", StringComparison.OrdinalIgnoreCase))
+        {
+            return int.TryParse(key[2..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int slotNumber) &&
+                   slotNumber >= 1 &&
+                   slotNumber <= Slots.Count;
+        }
+
+        if (key.StartsWith("g:", StringComparison.OrdinalIgnoreCase))
+        {
+            string gearId = key[2..];
+            return Gears.Any(g => string.Equals(g.Id, gearId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return false;
+    }
+
     public static List<GearProfile> CreateDefaultGears() =>
     [
         new(1, "低", FanCurve.DutyToRpm(30)),
@@ -581,12 +851,15 @@ public sealed class CurveLibrary
         library.Slots.Add(new SlotAssignment(turbo.Id, "TURBO"));
         library.Gears = new ObservableCollection<GearProfile>(CreateDefaultGears());
         library.Smart = new SmartControlSettings();
+        library.BaseOverrides = [];
+        library.LearningStates = [];
         library.Schedules = [];
         return library;
     }
 
     /// <summary>
     /// 读取损坏/手改过的 profiles.json 后做一次自修复，绝不因坏数据崩溃。
+    /// v4：保留挡位稳定 Id，清理已没有对应曲线/挡位的基础覆盖与学习状态。
     /// </summary>
     public void Normalize()
     {
@@ -595,6 +868,8 @@ public sealed class CurveLibrary
         Slots ??= [];
         Gears ??= [];
         Schedules ??= [];
+        BaseOverrides ??= [];
+        LearningStates ??= [];
         Smart ??= new SmartControlSettings();
         Smart.Normalize();
 
@@ -604,6 +879,8 @@ public sealed class CurveLibrary
             ReplaceAll(Profiles, defaults.Profiles);
             ReplaceAll(Slots, defaults.Slots);
             ReplaceAll(Gears, defaults.Gears);
+            BaseOverrides.Clear();
+            LearningStates.Clear();
             NormalizeSchedules();
             return;
         }
@@ -676,12 +953,15 @@ public sealed class CurveLibrary
         if (Gears.Count == 0)
         {
             ReplaceAll(Gears, CreateDefaultGears());
+            BaseOverrides.Clear();
+            LearningStates.Clear();
             NormalizeSchedules();
             return;
         }
 
         var normalizedGears = new List<GearProfile>();
         var usedGearNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedGearIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (GearProfile gear in Gears)
         {
             if (normalizedGears.Count >= NameRules.MaxGears)
@@ -699,13 +979,99 @@ public sealed class CurveLibrary
                 name = MakeUniqueGearName(name, usedGearNames);
             }
 
-            int rpm = Math.Clamp(gear.Rpm, 0, FanSpec.MaxRpm);
-            normalizedGears.Add(new GearProfile(normalizedGears.Count + 1, name, rpm));
+            // Id 是学习状态/覆盖的稳定键：重排、改名、改占空比都不动它；
+            // 只有缺失或重复时才补一个新的（v3→v4 的 legacy-gear-{No} 已在迁移时写入）。
+            string id = gear.Id?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(id) || !usedGearIds.Add(id))
+            {
+                id = Guid.NewGuid().ToString("N");
+                usedGearIds.Add(id);
+            }
+
+            var normalized = new GearProfile
+            {
+                Id = id,
+                No = normalizedGears.Count + 1,
+                Name = name,
+                DutyPercent = Math.Clamp(gear.DutyPercent, 0, 100)
+            };
+            normalizedGears.Add(normalized);
         }
 
         ReplaceAll(Gears, normalizedGears);
 
         NormalizeSchedules();
+        NormalizeSmartBaseStates();
+    }
+
+    /// <summary>
+    /// 基础覆盖/学习状态自修复：去掉空键和已没有对应曲线或挡位的条目，按基础身份去重，
+    /// 目标温度限制在 40–95，偏移限制在 ±10。
+    /// </summary>
+    private void NormalizeSmartBaseStates()
+    {
+        var overrides = new List<BaseOverride>();
+        var seenOverrideKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (BaseOverride? item in BaseOverrides)
+        {
+            if (item is null ||
+                !SmartBaseKey.IsValid(item.Key) ||
+                !seenOverrideKeys.Add(item.Key) ||
+                !IsKnownBaseKey(item.Key))
+            {
+                continue;
+            }
+
+            int? target = item.TargetTemperatureC;
+            if (target.HasValue && target.Value <= 0)
+            {
+                target = null;
+            }
+            else if (target.HasValue)
+            {
+                target = Math.Clamp(target.Value, SmartControlSettings.MinTargetC, SmartControlSettings.MaxTargetC);
+            }
+
+            SmartStrategy? strategy = item.Strategy;
+            if (strategy.HasValue && !Enum.IsDefined(strategy.Value))
+            {
+                strategy = null;
+            }
+
+            var normalized = new BaseOverride
+            {
+                Key = item.Key,
+                TargetTemperatureC = target,
+                Strategy = strategy
+            };
+            // 两个字段都跟随全局的覆盖没有意义，保留它只会增加“这里到底设了什么”的疑问
+            if (!normalized.FollowsGlobal)
+            {
+                overrides.Add(normalized);
+            }
+        }
+
+        ReplaceAll(BaseOverrides, overrides);
+
+        var learning = new List<BaseLearningState>();
+        var seenLearningKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (BaseLearningState? item in LearningStates)
+        {
+            if (item is null ||
+                !SmartBaseKey.IsValid(item.Key) ||
+                !seenLearningKeys.Add(item.Key) ||
+                !IsKnownBaseKey(item.Key))
+            {
+                continue;
+            }
+
+            double offset = Math.Round(
+                Math.Clamp(item.OffsetPercent, -SmartControlSettings.MaxLearningOffset, SmartControlSettings.MaxLearningOffset),
+                2);
+            learning.Add(new BaseLearningState { Key = item.Key, OffsetPercent = offset });
+        }
+
+        ReplaceAll(LearningStates, learning);
     }
 
     /// <summary>时间表自修复：补 Id、修时间、清理失效目标；没带标记的失效目标回退到第一个槽位/挡位。</summary>
@@ -728,11 +1094,8 @@ public sealed class CurveLibrary
 
             entry.Normalize();
 
-            // 开了智能却没有自己的配置（手改文件）时补一份全局配置；之后两者互不影响
-            if (entry.SmartEnabled && entry.SmartConfig is null)
-            {
-                entry.SmartConfig = Smart.Clone();
-            }
+            // v4：时间表不再持有完整智能配置；旧 SmartConfig 在迁移/反序列化时被丢弃，
+            // 时段只保留三态（Inherit/ForceOn/ForceOff），学习状态归基础。
 
             // 目标已被删除的条目保留原目标键和标记，等用户在那一行重新选目标（E10）；这里只修没带标记的失效目标
             if (!entry.TargetMissing &&
@@ -837,6 +1200,25 @@ public sealed class CoolerSlotState
     public string Summary => FanCurve.Summary(Points);
 }
 
+/// <summary>
+/// 设备端时间表显示状态（协议 v4 的 #STATE sstate）。由 PC 计算后经 #SSTATE 下发，设备只负责画时钟；
+/// 设备回显原值。Unknown 只用于 v3 帧缺字段。
+/// </summary>
+public enum DeviceScheduleState
+{
+    Unknown,
+    Off,
+    Idle,
+    Active,
+    Yielded
+}
+
+/// <summary>
+/// 设备按键请求（协议 v4 的 #STATE kact/kseq 或 req=action:seq）。
+/// 设备只发请求、不改本地状态；PC 处理成功后再下发 #SMART / #SCHED。
+/// </summary>
+public sealed record DeviceRequest(string Action, int Sequence);
+
 public sealed class CoolerDeviceState
 {
     public bool IsManual { get; init; }
@@ -878,6 +1260,18 @@ public sealed class CoolerDeviceState
     public int OffDuty { get; init; }
 
     public bool PcConnected { get; init; }
+
+    /// <summary>设备 OLED 是否点亮（协议 v4 的 oled=1/0）。v3 帧缺字段时按点亮处理。</summary>
+    public bool DisplayOn { get; init; } = true;
+
+    /// <summary>时间表总开关回显（协议 v4 的 smaster=1/0）；v3 帧缺字段时为 null（未知）。</summary>
+    public bool? ScheduleMasterOn { get; init; }
+
+    /// <summary>设备绘制时钟用的时间表状态（协议 v4 的 sstate）；v3 帧缺字段为 Unknown。</summary>
+    public DeviceScheduleState ScheduleState { get; init; } = DeviceScheduleState.Unknown;
+
+    /// <summary>设备按键请求；只在设备发出后的 2 秒窗口内出现在状态帧里。</summary>
+    public DeviceRequest? Request { get; init; }
 
     public DateTime UpdatedAt { get; init; }
 }

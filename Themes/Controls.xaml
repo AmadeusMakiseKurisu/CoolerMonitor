@@ -481,7 +481,8 @@
     </Style>
 
     <!-- 列表行删除（槽位 / 挡位 / 时间表共用）：删除按钮在卡片外、淡灰透明底；
-         两步确认，第一次点变红色 ×（绑定模型 DeleteArmed），第二次才删除。 -->
+         两步确认，第一次点变红色 ×（绑定模型 DeleteArmed），第二次才删除。
+         模板里先写普通 hover、后写 armed 与 armed+hover，保证 armed 红底不会被鼠标悬停盖掉。 -->
     <Style x:Key="RowDeleteButton" TargetType="Button" BasedOn="{StaticResource SmallSubtleButtonStyle}">
         <Setter Property="Width" Value="22" />
         <Setter Property="MinWidth" Value="22" />
@@ -491,10 +492,44 @@
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bg"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="7">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bg" Property="Background" Value="{DynamicResource ControlHoverBrush}" />
+                        </Trigger>
+                        <DataTrigger Binding="{Binding DataContext.DeleteArmed, RelativeSource={RelativeSource TemplatedParent}}" Value="True">
+                            <Setter TargetName="Bg" Property="Background" Value="#1AE11D48" />
+                            <Setter TargetName="Bg" Property="BorderBrush" Value="#55E11D48" />
+                            <Setter TargetName="Bg" Property="BorderThickness" Value="1" />
+                        </DataTrigger>
+                        <MultiDataTrigger>
+                            <MultiDataTrigger.Conditions>
+                                <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource TemplatedParent}}" Value="True" />
+                                <Condition Binding="{Binding DataContext.DeleteArmed, RelativeSource={RelativeSource TemplatedParent}}" Value="True" />
+                            </MultiDataTrigger.Conditions>
+                            <Setter TargetName="Bg" Property="Background" Value="#33E11D48" />
+                            <Setter TargetName="Bg" Property="BorderBrush" Value="#88E11D48" />
+                            <Setter TargetName="Bg" Property="BorderThickness" Value="1" />
+                        </MultiDataTrigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
         <Style.Triggers>
             <DataTrigger Binding="{Binding DeleteArmed}" Value="True">
                 <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
-                <Setter Property="Background" Value="#1AE11D48" />
                 <Setter Property="BorderBrush" Value="#55E11D48" />
                 <Setter Property="BorderThickness" Value="1" />
             </DataTrigger>

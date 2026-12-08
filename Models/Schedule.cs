@@ -6,7 +6,47 @@ using System.Text.Json.Serialization;
 namespace CoolerMonitor.Models;
 
 /// <summary>
-/// 时间表条目：星期 + 开始/结束时间 + 目标（自动槽位或手动挡位）+ 启用 + 该时段自己的智能开关与配置。
+/// 时间表时段的智能三态（v4）：默认继承全局；ForceOn/ForceOff 覆盖全局开关。
+/// 时段不再持有完整智能配置，也不独立保存学习状态。
+/// </summary>
+public enum ScheduleSmartMode
+{
+    Inherit,
+    ForceOn,
+    ForceOff
+}
+
+/// <summary>时间表行三态下拉框的选项：Mode 绑定到 ScheduleEntry.SmartMode，Display 是中文文案。</summary>
+public sealed record ScheduleSmartOption(ScheduleSmartMode Mode, string Display);
+
+public static class ScheduleSmartInfo
+{
+    public static string DisplayName(ScheduleSmartMode mode) => mode switch
+    {
+        ScheduleSmartMode.ForceOn => "强制开",
+        ScheduleSmartMode.ForceOff => "强制关",
+        _ => "继承"
+    };
+
+    /// <summary>计划卡片里的短后缀；“继承”不写，避免每行都堆一句。</summary>
+    public static string PlanSuffix(ScheduleSmartMode mode) => mode switch
+    {
+        ScheduleSmartMode.ForceOn => "（智能强制开）",
+        ScheduleSmartMode.ForceOff => "（智能强制关）",
+        _ => string.Empty
+    };
+
+    /// <summary>时间表行下拉框用的固定选项，顺序即“继承 / 强制开 / 强制关”。</summary>
+    public static IReadOnlyList<ScheduleSmartOption> Options { get; } =
+    [
+        new(ScheduleSmartMode.Inherit, DisplayName(ScheduleSmartMode.Inherit)),
+        new(ScheduleSmartMode.ForceOn, DisplayName(ScheduleSmartMode.ForceOn)),
+        new(ScheduleSmartMode.ForceOff, DisplayName(ScheduleSmartMode.ForceOff))
+    ];
+}
+
+/// <summary>
+/// 时间表条目：星期 + 开始/结束时间 + 目标（自动槽位或手动挡位）+ 启用 + 智能三态。
 /// 时间存为 "HH:mm" 字符串，便于手改 profiles.json；跨午夜由 Start &gt; End 表示。
 /// </summary>
 public sealed class ScheduleEntry : INotifyPropertyChanged
@@ -18,8 +58,7 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
     private string _startText = "08:00";
     private string _endText = "18:00";
     private string _target = "S1";
-    private bool _smartEnabled;
-    private SmartControlSettings? _smartConfig;
+    private ScheduleSmartMode _smartMode = ScheduleSmartMode.Inherit;
     private bool _targetMissing;
     private bool _mon = true;
     private bool _tue = true;
@@ -89,23 +128,25 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
     /// <summary>占位项键的后缀；带它的键不是合法的目标键，TryParse 会拒绝。</summary>
     public const string MissingTargetSuffix = "!";
 
-    /// <summary>该时段是否开智能；旧文件没有这个键时读出来是关。开关本身只由这一位决定。</summary>
-    public bool SmartEnabled
+    /// <summary>
+    /// 该时段的智能三态（v4）：Inherit 用全局 Smart.Enabled，ForceOn/ForceOff 覆盖全局。
+    /// 旧文件没有这个键时默认继承；旧 SmartEnabled 布尔字段不再读取（v3 迁移统一重置为继承）。
+    /// </summary>
+    public ScheduleSmartMode SmartMode
     {
-        get => _smartEnabled;
-        set => Set(ref _smartEnabled, value);
+        get => _smartMode;
+        set
+        {
+            if (Set(ref _smartMode, value))
+            {
+                OnPropertyChanged(nameof(SmartModeText));
+                OnPropertyChanged(nameof(SummaryText));
+            }
+        }
     }
 
-    /// <summary>
-    /// 该时段自己的智能配置：首次打开智能时复制一份当时的全局设置，之后两者互不影响。
-    /// 没开过智能时为 null；其中的 Enabled 不用，开关看 SmartEnabled。
-    /// </summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public SmartControlSettings? SmartConfig
-    {
-        get => _smartConfig;
-        set => Set(ref _smartConfig, value);
-    }
+    [JsonIgnore]
+    public string SmartModeText => ScheduleSmartInfo.DisplayName(_smartMode);
 
     /// <summary>
     /// 持久化标记：目标槽位或挡位已被删除。保留原目标键，不改指其它目标；
@@ -458,6 +499,10 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
         }
 
         Target = ScheduleTarget.NormalizeKey(_target);
+        if (!Enum.IsDefined(_smartMode))
+        {
+            SmartMode = ScheduleSmartMode.Inherit;
+        }
         // v3.2.0：允许一个星期一都不选；未选星期的条目保存后不参与计划与覆盖计算，
         // 不再强制改成一至五（旧行为会让用户无法表达“暂时不生效”的条目）。
 
@@ -480,8 +525,7 @@ public sealed class ScheduleEntry : INotifyPropertyChanged
             Fri = Fri,
             Sat = Sat,
             Sun = Sun,
-            SmartEnabled = SmartEnabled,
-            SmartConfig = SmartConfig?.Clone(),
+            SmartMode = SmartMode,
             TargetMissing = TargetMissing
         };
     }

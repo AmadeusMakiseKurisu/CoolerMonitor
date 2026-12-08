@@ -499,14 +499,13 @@
                                         </Grid>
 
                                         <!-- 风速：预设风速条（基础是 MANUAL 时可拖，填充用流动渐变）+ 智能生效时出现的智能风速条；
-                                             两行各有一组自己的百分比与转速读数，两列左右对齐；PWM 是设备全局设置，两行都显示同一个值 -->
+                                             两行各有一组自己的百分比与转速读数，两列左右对齐；PWM 频率只在高级调控里以 kHz 编辑 -->
                                         <Grid Margin="0,0,0,5">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="72" />
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="62" />
                                                 <ColumnDefinition Width="70" />
-                                                <ColumnDefinition Width="86" />
                                             </Grid.ColumnDefinitions>
                                             <Grid.RowDefinitions>
                                                 <RowDefinition Height="Auto" />
@@ -528,7 +527,7 @@
                                                     VerticalAlignment="Center" />
                                             <Border x:Name="SmartSpeedRow"
                                                     Grid.Row="1"
-                                                    Grid.ColumnSpan="5"
+                                                    Grid.ColumnSpan="4"
                                                     Height="0"
                                                     Opacity="0"
                                                     Visibility="Collapsed"
@@ -539,7 +538,6 @@
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="62" />
                                                         <ColumnDefinition Width="70" />
-                                                        <ColumnDefinition Width="86" />
                                                     </Grid.ColumnDefinitions>
                                                     <TextBlock Text="智能风速"
                                                                AutomationProperties.AutomationId="SmartSpeedLabel"
@@ -569,14 +567,6 @@
                                                                HorizontalAlignment="Right"
                                                                Margin="0,0,6,0"
                                                                ToolTip="按设备实际输出换算的转速，不是实测 tach" />
-                                                    <TextBlock x:Name="SmartPwmText"
-                                                               Grid.Column="4"
-                                                               Text="--"
-                                                               FontSize="10.5"
-                                                               Foreground="{DynamicResource TextMutedBrush}"
-                                                               VerticalAlignment="Center"
-                                                               HorizontalAlignment="Right"
-                                                               ToolTip="设备回报的 PWM 频率，与预设行同一个全局值" />
                                                 </Grid>
                                             </Border>
                                             <TextBlock x:Name="PresetDutyText"
@@ -598,13 +588,6 @@
                                                        HorizontalAlignment="Right"
                                                        Margin="0,0,6,0"
                                                        ToolTip="按预设占空比换算的转速，不是实测 tach" />
-                                            <TextBlock x:Name="PwmText"
-                                                       Grid.Column="4"
-                                                       Text="--"
-                                                       FontSize="10.5"
-                                                       Foreground="{DynamicResource TextMutedBrush}"
-                                                       VerticalAlignment="Center"
-                                                       HorizontalAlignment="Right" />
                                         </Grid>
 
                                         <!-- 当前槽位曲线摘要 -->
@@ -708,7 +691,7 @@
                                                 </StackPanel>
 
                                                 <StackPanel Grid.Column="4">
-                                                    <TextBlock Text="PWM 频率"
+                                                    <TextBlock Text="PWM 频率 (kHz)"
                                                                FontSize="10"
                                                                Foreground="{DynamicResource TextMutedBrush}" />
                                                     <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
@@ -717,15 +700,20 @@
                                                                  Width="62"
                                                                  Height="24"
                                                                  FontSize="11"
-                                                                 Text="15000"
+                                                                 Text="25.0"
                                                                  LostFocus="FrequencyTextBox_LostFocus"
-                                                                 PreviewKeyDown="FrequencyTextBox_PreviewKeyDown" />
-                                                        <TextBlock Text="Hz"
+                                                                 PreviewKeyDown="FrequencyTextBox_PreviewKeyDown"
+                                                                 ToolTip="21–28 kHz，默认 25.0；保存到 config.json 并在连接时写回设备" />
+                                                        <TextBlock Text="kHz"
                                                                    FontSize="10.5"
                                                                    Foreground="{DynamicResource TextMutedBrush}"
                                                                    VerticalAlignment="Center"
                                                                    Margin="4,0,0,0" />
                                                     </StackPanel>
+                                                    <TextBlock Text="21–28 kHz"
+                                                               FontSize="9.5"
+                                                               Foreground="{DynamicResource TextMutedBrush}"
+                                                               Margin="0,2,0,0" />
                                                 </StackPanel>
                                             </Grid>
                                         </Expander>
@@ -872,19 +860,19 @@
                                                 </Grid.ColumnDefinitions>
                                                 <Grid Grid.Column="0">
                                                     <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="30" />
-                                                        <ColumnDefinition Width="110" />
+                                                        <ColumnDefinition Width="36" />
+                                                        <ColumnDefinition Width="140" />
+                                                        <ColumnDefinition Width="80" />
+                                                        <ColumnDefinition Width="100" />
                                                         <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="64" />
-                                                        <ColumnDefinition Width="84" />
                                                         <ColumnDefinition Width="54" />
                                                         <ColumnDefinition Width="26" />
                                                     </Grid.ColumnDefinitions>
-                                                    <TextBlock Text="序号" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
-                                                    <TextBlock Grid.Column="1" Text="名称" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="4,0,0,0" />
-                                                    <TextBlock Grid.Column="2" Text="曲线" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="5,0,0,0" />
-                                                    <TextBlock Grid.Column="3" Text="占空比 %" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
-                                                    <TextBlock Grid.Column="4" Text="转速 RPM" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                    <TextBlock Text="序号" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                    <TextBlock Grid.Column="1" Text="名称" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                    <TextBlock Grid.Column="2" Text="占空比 %" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                    <TextBlock Grid.Column="3" Text="转速 RPM" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" />
+                                                    <TextBlock Grid.Column="4" Text="曲线" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="5,0,0,0" />
                                                     <TextBlock Grid.Column="5" Text="应用" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
                                                     <TextBlock Grid.Column="6" Text="拖动" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" />
                                                 </Grid>
@@ -927,11 +915,11 @@
                                                                     Padding="6,5">
                                                                 <Grid>
                                                                     <Grid.ColumnDefinitions>
-                                                                        <ColumnDefinition Width="30" />
-                                                                        <ColumnDefinition Width="110" />
+                                                                        <ColumnDefinition Width="36" />
+                                                                        <ColumnDefinition Width="140" />
+                                                                        <ColumnDefinition Width="80" />
+                                                                        <ColumnDefinition Width="100" />
                                                                         <ColumnDefinition Width="*" />
-                                                                        <ColumnDefinition Width="64" />
-                                                                        <ColumnDefinition Width="84" />
                                                                         <ColumnDefinition Width="54" />
                                                                         <ColumnDefinition Width="26" />
                                                                     </Grid.ColumnDefinitions>
@@ -952,7 +940,7 @@
                                                                              Text="{Binding SlotName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                              LostFocus="SlotNameBox_LostFocus"
                                                                              ToolTip="槽位名（ASCII，最多 8 字符，不可为 MANUAL）" />
-                                                                    <ComboBox Grid.Column="2"
+                                                                    <ComboBox Grid.Column="4"
                                                                               Style="{StaticResource CurveSlotCombo}"
                                                                               ItemsSource="{Binding Profiles, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
                                                                               SelectedItem="{Binding Profile, Mode=TwoWay}"
@@ -969,14 +957,14 @@
                                                                             </DataTemplate>
                                                                         </ComboBox.ItemTemplate>
                                                                     </ComboBox>
-                                                                    <TextBlock Grid.Column="3"
+                                                                    <TextBlock Grid.Column="2"
                                                                                Text="{Binding CurveDutyText}"
                                                                                FontSize="10.5"
                                                                                Foreground="{DynamicResource TextMutedBrush}"
                                                                                VerticalAlignment="Center"
                                                                                Margin="8,0,0,0"
                                                                                ToolTip="槽位曲线上最高点的占空比（预览）" />
-                                                                    <TextBlock Grid.Column="4"
+                                                                    <TextBlock Grid.Column="3"
                                                                                Text="{Binding CurveRpmText}"
                                                                                FontSize="10.5"
                                                                                Foreground="{DynamicResource TextMutedBrush}"
@@ -987,6 +975,7 @@
                                                                             Style="{StaticResource CurveRowButton}"
                                                                             Content="应用"
                                                                             Click="SlotApplyButton_Click"
+                                                                            IsEnabled="{Binding DataContext.BaseApplyEnabled, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
                                                                             ToolTip="把基础切换到该槽位（#MODE 序号）；智能开关保持；时间表接管中/校准中不可用" />
                                                                     <Border Grid.Column="6"
                                                                             Width="26"
@@ -1354,7 +1343,8 @@
                                                                         Style="{StaticResource CurveRowButton}"
                                                                         Content="应用"
                                                                         Click="GearApplyButton_Click"
-                                                                        ToolTip="把基础设为该挡位并发送 #BASE 序号 风速；智能开着也能用，时间表接管中不可用" />
+                                                                        IsEnabled="{Binding DataContext.BaseApplyEnabled, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                                        ToolTip="把基础设为该挡位并发送 #BASE 序号 风速；智能开着也能用，时间表接管中/校准中不可用" />
                                                                 <Border Grid.Column="6"
                                                                         Width="26"
                                                                         Height="26"
@@ -1447,6 +1437,10 @@
                                                Foreground="{DynamicResource TextSecondaryBrush}" />
                                 </Border>
                                 <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="430" />
                                         <ColumnDefinition Width="12" />
@@ -1605,31 +1599,12 @@
 
                                             <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,12,0,10" />
 
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="Auto" />
-                                                </Grid.ColumnDefinitions>
-                                                <StackPanel>
-                                                    <CheckBox x:Name="SmartLearningCheckBox"
-                                                              Style="{StaticResource FluentToggleStyle}"
-                                                              Content="学习偏移"
-                                                              Checked="SmartLearning_Changed"
-                                                              Unchecked="SmartLearning_Changed"
-                                                              ToolTip="持续偏差会累计为 ±10% 的占空比偏移" />
-                                                    <TextBlock x:Name="SmartOffsetText"
-                                                               Text="学习偏移 +0.0% / ±10%"
-                                                               FontSize="10.5"
-                                                               Foreground="{DynamicResource TextMutedBrush}"
-                                                               Margin="0,4,0,0" />
-                                                </StackPanel>
-                                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <Button Style="{StaticResource SmallSubtleButtonStyle}"
-                                                            Content="清零偏移"
-                                                            Click="SmartResetOffset_Click"
-                                                            ToolTip="只清零当前配置的学习偏移，设备不回基准" />
-                                                </StackPanel>
-                                            </Grid>
+                                            <CheckBox x:Name="SmartLearningCheckBox"
+                                                      Style="{StaticResource FluentToggleStyle}"
+                                                      Content="学习偏移（全局开关）"
+                                                      Checked="SmartLearning_Changed"
+                                                      Unchecked="SmartLearning_Changed"
+                                                      ToolTip="持续偏差会累计为 ±10% 的占空比偏移；每个基础的状态在下方“基础覆盖”里单独查看/清零" />
 
                                             <Button Style="{StaticResource SubtleButtonStyle}"
                                                     Height="28"
@@ -1703,12 +1678,141 @@
                                                     CornerRadius="8"
                                                     Padding="10,8"
                                                     Margin="0,14,0,0">
-                                                <TextBlock Text="说明：PC 端负责目标温度、迟滞、尖峰过滤、升降速限制与 ±10% 学习偏移，结果作为占空比下发，叠在设备当前的基础之上。基准取设备当前的基础：槽位按曲线在当前温度下的值，挡位和手动按固定风速；换基础不影响智能开关。时间表接管中，这里改动的参数写入该时段的配置并立即生效，接管结束后换回全局配置。关闭智能调节或点“清零偏移”都不会改变设备的基础。"
+                                                <TextBlock Text="说明：PC 端负责目标温度、迟滞、尖峰过滤、升降速限制与 ±10% 学习偏移，结果作为占空比下发，叠在设备当前的基础之上。基准取设备当前的基础：槽位按曲线在当前温度下的值，挡位和手动按固定风速；换基础不影响智能开关。智能页只编辑全局策略；某个基础要不同的目标/策略时，在下方“基础覆盖”里单独设置。"
                                                            FontSize="10.5"
                                                            Foreground="{DynamicResource TextMutedBrush}"
                                                            TextWrapping="Wrap"
                                                            LineHeight="16" />
                                             </Border>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- v4 基础覆盖：选择任意槽位/挡位/手动，编辑该基础的目标温度 + 策略 + 学习偏移 -->
+                                    <Border Grid.Row="1" Grid.ColumnSpan="3"
+                                            Style="{StaticResource FluentCardStyle}"
+                                            Padding="14,12"
+                                            Margin="0,12,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="基础覆盖"
+                                                       FontSize="12"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}" />
+                                            <TextBlock x:Name="SmartOverrideSummaryText"
+                                                       Text="未做覆盖的槽位/挡位/手动都继承全局策略；覆盖只含目标温度与策略，不改变智能开关。"
+                                                       FontSize="10.5"
+                                                       Foreground="{DynamicResource TextMutedBrush}"
+                                                       TextWrapping="Wrap"
+                                                       Margin="0,4,0,10" />
+
+                                            <Grid>
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="8" />
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="8" />
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="8" />
+                                                    <RowDefinition Height="Auto" />
+                                                </Grid.RowDefinitions>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="84" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="84" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+
+                                                <TextBlock Text="基础"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                                           VerticalAlignment="Center" />
+                                                <ComboBox x:Name="SmartOverrideBaseCombo"
+                                                          Grid.Column="1" Grid.ColumnSpan="3"
+                                                          Style="{StaticResource FluentComboBoxStyle}"
+                                                          Height="28"
+                                                          FontSize="11"
+                                                          SelectedValuePath="Key"
+                                                          ItemsSource="{Binding SmartOverrideBases}"
+                                                          SelectionChanged="SmartOverrideBase_SelectionChanged"
+                                                          ToolTip="选择要编辑的槽位/挡位/手动。槽位按位置各自独立（同一条曲线绑定到两个槽位也分别设置）；挡位按稳定身份，拖动重排后仍是同一个挡位">
+                                                    <ComboBox.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding Display}"
+                                                                       FontSize="11"
+                                                                       TextTrimming="CharacterEllipsis" />
+                                                        </DataTemplate>
+                                                    </ComboBox.ItemTemplate>
+                                                </ComboBox>
+
+                                                <TextBlock Grid.Row="2" Text="目标温度"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                                           VerticalAlignment="Center" />
+                                                <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <CheckBox x:Name="SmartOverrideFollowTargetCheckBox"
+                                                              Style="{StaticResource FluentToggleStyle}"
+                                                              Content="跟随全局"
+                                                              Checked="SmartOverrideFollowTarget_Changed"
+                                                              Unchecked="SmartOverrideFollowTarget_Changed"
+                                                              ToolTip="勾选时使用全局目标温度；取消后下面的滑块才生效" />
+                                                    <TextBlock x:Name="SmartOverrideTargetValueText"
+                                                               Text="75 °C"
+                                                               FontSize="11"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{DynamicResource AccentBrush}"
+                                                               VerticalAlignment="Center"
+                                                               Margin="8,0,0,0" />
+                                                </StackPanel>
+                                                <TextBlock Grid.Row="2" Grid.Column="2" Text="策略"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                                           VerticalAlignment="Center"
+                                                           Margin="10,0,0,0" />
+                                                <ComboBox x:Name="SmartOverrideStrategyCombo"
+                                                          Grid.Row="2" Grid.Column="3"
+                                                          Style="{StaticResource FluentComboBoxStyle}"
+                                                          Height="28"
+                                                          FontSize="11"
+                                                          SelectionChanged="SmartOverrideStrategy_SelectionChanged">
+                                                    <ComboBoxItem Content="跟随全局" />
+                                                    <ComboBoxItem Content="均衡" />
+                                                    <ComboBoxItem Content="散热优先" />
+                                                    <ComboBoxItem Content="静音优先" />
+                                                </ComboBox>
+
+                                                <Slider x:Name="SmartOverrideTargetSlider"
+                                                        Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3"
+                                                        Style="{StaticResource FluentSliderStyle}"
+                                                        Minimum="40"
+                                                        Maximum="95"
+                                                        TickFrequency="1"
+                                                        IsSnapToTickEnabled="True"
+                                                        ValueChanged="SmartOverrideTargetSlider_ValueChanged" />
+
+                                                <TextBlock Grid.Row="5" Text="学习偏移"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock x:Name="SmartOverrideLearningText"
+                                                           Grid.Row="5" Grid.Column="1"
+                                                           Text="学习偏移 +0.0% / ±10%"
+                                                           FontSize="10.5"
+                                                           Foreground="{DynamicResource TextMutedBrush}"
+                                                           VerticalAlignment="Center" />
+                                                <Button Grid.Row="5" Grid.Column="2" Grid.ColumnSpan="2"
+                                                        Style="{StaticResource SmallSubtleButtonStyle}"
+                                                        Content="清零本基础偏移"
+                                                        HorizontalAlignment="Left"
+                                                        Click="SmartOverrideResetLearning_Click"
+                                                        ToolTip="只清零选中基础的学习偏移，设备不回基准；不影响其它基础" />
+
+                                                <Button Grid.Row="7" Grid.Column="0" Grid.ColumnSpan="2"
+                                                        Style="{StaticResource SmallSubtleButtonStyle}"
+                                                        Content="清除本基础覆盖"
+                                                        HorizontalAlignment="Left"
+                                                        Click="SmartOverrideClear_Click"
+                                                        ToolTip="目标温度与策略都恢复跟随全局；已有学习偏移保留，可再用上面的按钮清零" />
+                                            </Grid>
                                         </StackPanel>
                                     </Border>
                                 </Grid>
@@ -1956,7 +2060,7 @@
                                                 <ColumnDefinition Width="10" />
                                                 <ColumnDefinition Width="72" />
                                                 <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="46" />
+                                                <ColumnDefinition Width="64" />
                                                 <ColumnDefinition Width="30" />
                                                 <ColumnDefinition Width="28" />
                                             </Grid.ColumnDefinitions>
@@ -1965,7 +2069,7 @@
                                             <TextBlock Grid.Column="4" Text="开始" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
                                             <TextBlock Grid.Column="6" Text="结束" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
                                             <TextBlock Grid.Column="7" Text="目标（槽位 / 挡位）" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="6,0" />
-                                            <TextBlock Grid.Column="8" Text="智能" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" ToolTip="该时段是否开智能，用的是它自己的配置；正被接管时点这一行的开关等于点模式行的 AUTO" />
+                                            <TextBlock Grid.Column="8" Text="智能" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" ToolTip="本时段智能三态：继承 = 跟随全局开关，强制开/强制关 = 覆盖全局；时段不保存独立策略与学习状态" />
                                         </Grid>
 
                                         <ItemsControl x:Name="ScheduleItemsControl"
@@ -1997,7 +2101,7 @@
                                                                     <ColumnDefinition Width="10" />
                                                                     <ColumnDefinition Width="72" />
                                                                     <ColumnDefinition Width="*" />
-                                                                    <ColumnDefinition Width="46" />
+                                                                    <ColumnDefinition Width="64" />
                                                                     <ColumnDefinition Width="30" />
                                                                     <ColumnDefinition Width="28" />
                                                                 </Grid.ColumnDefinitions>
@@ -2076,12 +2180,24 @@
                                                                     </ComboBox.ItemTemplate>
                                                                 </ComboBox>
 
-                                                                <CheckBox Grid.Column="8"
-                                                                          Style="{StaticResource FluentToggleStyle}"
-                                                                          IsChecked="{Binding SmartEnabled, Mode=TwoWay}"
-                                                                          Click="ScheduleSmart_Changed"
+                                                                <ComboBox Grid.Column="8"
+                                                                          Style="{StaticResource FluentComboBoxStyle}"
+                                                                          Height="26"
+                                                                          FontSize="11"
+                                                                          SelectedValuePath="Mode"
+                                                                          SelectedValue="{Binding SmartMode, Mode=OneWay}"
+                                                                          ItemsSource="{Binding DataContext.ScheduleSmartModes, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                                          SelectionChanged="ScheduleSmartMode_Changed"
                                                                           VerticalAlignment="Center"
-                                                                          ToolTip="该时段是否开智能；正被接管时点它等于点模式行的 AUTO" />
+                                                                          ToolTip="继承 = 跟随全局智能开关；强制开/强制关 = 本时段覆盖全局">
+                                                                    <ComboBox.ItemTemplate>
+                                                                        <DataTemplate>
+                                                                            <TextBlock Text="{Binding Display}"
+                                                                                       FontSize="11"
+                                                                                       TextTrimming="CharacterEllipsis" />
+                                                                        </DataTemplate>
+                                                                    </ComboBox.ItemTemplate>
+                                                                </ComboBox>
 
                                                                 <Button Grid.Column="9"
                                                                         Style="{StaticResource ScheduleCellButton}"
@@ -2647,7 +2763,30 @@
                                                       ToolTip="控制预设风速条的流动渐变和智能风速条的动效；&#x0a;关闭后两条都停在静止画面上，窗口最小化或收在托盘时自动暂停。"
                                                       Checked="OptionToggle_Changed"
                                                       Unchecked="OptionToggle_Changed" />
+
+                                            <StackPanel Grid.Row="4" Grid.Column="1">
+                                                <CheckBox x:Name="OledDisplayCheckBox"
+                                                          Style="{StaticResource FluentToggleStyle}"
+                                                          Content="设备 OLED 显示"
+                                                          Checked="OledDisplay_Changed"
+                                                          Unchecked="OledDisplay_Changed"
+                                                          ToolTip="电脑端状态保存到 config.json；断开/未连接时设备自动点亮，校准期间强制点亮。协议 v3 旧固件不支持这个开关。" />
+                                                <TextBlock x:Name="OledStateText"
+                                                           Text="设备未连接（点亮）"
+                                                           FontSize="10"
+                                                           Foreground="{DynamicResource TextMutedBrush}"
+                                                           Margin="2,3,0,0"
+                                                           TextWrapping="Wrap" />
+                                            </StackPanel>
                                                 </Grid>
+
+                                                <TextBlock x:Name="OledFirmwareHintText"
+                                                           Text="旧固件（协议 v3）不支持电脑端 OLED 开关；升级到 v3.3.0 固件后可用。"
+                                                           Visibility="Collapsed"
+                                                           FontSize="10.5"
+                                                           Foreground="{DynamicResource TextMutedBrush}"
+                                                           TextWrapping="Wrap"
+                                                           Margin="2,6,0,0" />
 
                                                 <TextBlock Text="计划任务开机固定静默；普通自启受「启动时静默到托盘」影响。"
                                                            FontSize="10.5"

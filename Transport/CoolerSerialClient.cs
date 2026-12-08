@@ -49,7 +49,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     private volatile bool _binaryMode;
     private byte _txFrameSeq;
     private readonly StringBuilder _asciiLine = new();
-    // 协议 v3 的 #STATE 最长约 513 字节，旧上限 520 只剩 6 字节余量；加大到 1024
+    // #STATE 在 v4 追加 oled/smaster/sstate/kact/kseq 后仍不足 800 字节；1024 有充足余量
     private readonly byte[] _frameBuffer = new byte[1024];
     private int _frameState;
     private int _frameLen;
@@ -59,10 +59,16 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     private byte _frameCrcLo;
     private ushort _frameCrc;
 
-    /// <summary>本程序只认协议 v3：握手回 “#HELLO 3” 才进入二进制帧，其余版本一律不发命令。</summary>
-    public const int RequiredProtocolVersion = 3;
+    /// <summary>
+    /// 本程序支持的最高协议版本（v4）。握手回 “#HELLO 4” 用完整功能；回 “#HELLO 3” 按旧固件降级
+    /// （OLED 开关、设备请求、SCHED 临时 ssmart/时间表键都不支持），低于 v3 或高于 v4 一律拒绝。
+    /// </summary>
+    public const int RequiredProtocolVersion = 4;
 
-    // 0 表示未知（还没握手或设备没应答）；握手成功后记为 3
+    /// <summary>降级可用的最低协议版本；v3 帧缺少 v4 的可选字段，解析时按默认值补齐。</summary>
+    public const int MinimumProtocolVersion = 3;
+
+    // 0 表示未知（还没握手或设备没应答）；握手成功后记为 3 或 4
     private volatile int _protocolVersion;
     private volatile bool _firmwareRejected;
 
@@ -77,8 +83,14 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     /// <summary>握手得到的协议版本；0 表示未知。</summary>
     public int ProtocolVersion => _protocolVersion;
 
-    /// <summary>握手后固件版本不为 3：连接保留，但除 #HELLO 外不再发任何命令。</summary>
+    /// <summary>握手后固件版本不在支持范围：连接保留，但除 #HELLO 外不再发任何命令。</summary>
     public bool IsFirmwareRejected => _firmwareRejected;
+
+    /// <summary>完整 v4 固件：支持 OLED 开关、#SSTATE 时钟状态、设备按键请求与 SCHED 临时 ssmart。</summary>
+    public bool SupportsFirmwareV4 => _protocolVersion >= 4;
+
+    /// <summary>v3 旧固件降级：只能做基础/智能/时间表接管和频率，OLED 开关置灰、无设备请求。</summary>
+    public bool IsDegradedV3 => _protocolVersion == 3;
 
     public event Action<ConnectionState, string>? StateChanged;
     public event Action<int, DateTime>? DutyCycleUpdated;
@@ -144,7 +156,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             return false;
         }
 
-        // 温度推送不经过 SendCommandAsync，这里单独过协议门禁：握手确认 v3 之前一律不发
+        // 温度推送不经过 SendCommandAsync，这里单独过协议门禁：握手确认 v3/v4 之前一律不发
         if (!IsProtocolAccepted)
         {
             return false;
@@ -331,8 +343,8 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     }
 
     /// <summary>
-    /// 发送门禁：握手确认协议 v3 之后才放行全部命令（含心跳与 #GET）；
-    /// 版本不为 3 时只放行 #HELLO，其余一律拒绝，不向设备发任何字节。
+    /// 发送门禁：握手确认协议 v3/v4 之后才放行全部命令（含心跳与 #GET）；
+    /// 版本不在支持范围时只放行 #HELLO，其余一律拒绝，不向设备发任何字节。
     /// </summary>
     private bool IsSendAllowed(string command)
     {
@@ -340,7 +352,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
                command.StartsWith("#HELLO", StringComparison.OrdinalIgnoreCase);
     }
 
-    private bool IsProtocolAccepted => _protocolVersion == RequiredProtocolVersion;
+    private bool IsProtocolAccepted => _protocolVersion is >= MinimumProtocolVersion and <= RequiredProtocolVersion;
 
     /// <summary>握手已有结果：确认了协议版本，或固件被拒。</summary>
     private bool IsHandshakeSettled => _protocolVersion != 0 || _firmwareRejected;
@@ -405,6 +417,46 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     }
 
     public Task<bool> QueryStateAsync(CancellationToken ct = default) => SendCommandAsync("#GET", ct);
+
+    /// <summary>
+    /// v4 设备 OLED 开关（#OLED 1/0，走 ACK）。旧 v3 固件没有这条命令，直接返回 false，
+    /// 界面据此把开关置灰并提示“固件不支持”。
+    /// </summary>
+    public Task<bool> SendOledAsync(bool enabled, CancellationToken ct = default) =>
+        SupportsFirmwareV4
+            ? SendCommandAsync("#OLED " + (enabled ? "1" : "0"), ct)
+            : Task.FromResult(false);
+
+    /// <summary>
+    /// 时间表时钟状态（#SSTATE）。设备只按 sstate 画图标并原样回显；v3 固件没有这条命令，直接返回 false。
+    /// 用固件文档明确支持的 key=value 写法（sstate=active smaster=1），不要用裸位置参数：
+    /// 固件解析器对位置参数的支持是后加的，key=value 才是协议里写明的形式，避免旧固件整条 NAK。
+    /// </summary>
+    public Task<bool> SendScheduleStateAsync(DeviceScheduleState state, bool masterEnabled, CancellationToken ct = default)
+    {
+        if (!SupportsFirmwareV4)
+        {
+            return Task.FromResult(false);
+        }
+
+        return SendCommandAsync(BuildScheduleStateCommand(state, masterEnabled), ct);
+    }
+
+    /// <summary>
+    /// #SSTATE 的命令行。固件按 token 的 key=value 解析（sstate=/state=、smaster=/master=），
+    /// 裸位置参数只在后加的兼容分支里被接受，所以这里固定用 key=value，任何 v4 固件都能认。
+    /// </summary>
+    internal static string BuildScheduleStateCommand(DeviceScheduleState state, bool masterEnabled)
+    {
+        string text = state switch
+        {
+            DeviceScheduleState.Idle => "idle",
+            DeviceScheduleState.Active => "active",
+            DeviceScheduleState.Yielded => "yielded",
+            _ => "off"
+        };
+        return $"#SSTATE sstate={text} smaster={(masterEnabled ? "1" : "0")}";
+    }
 
     /// <summary>
     /// 电脑端只在“已连接、未暂停、最近一次采样有有效温度”时发送心跳，
@@ -765,16 +817,18 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
     }
 
     /// <summary>
-    /// 握手应答只认 “#HELLO 3”：版本等于 3 才进入二进制帧模式并补发 #GET。
-    /// 收到了应答但版本不是 3（含无法解析的应答）时连接保留、除 #HELLO 外不再发命令、入站字节丢弃，
-    /// 由界面提示“固件版本过旧，请先升级固件”；完全没有应答不走这里，见连接后的重试循环。
+    /// 握手应答接受 “#HELLO 4”（完整功能）和 “#HELLO 3”（旧固件降级）：
+    /// 两者都进入二进制帧模式并补发 #GET；其它版本（含无法解析的应答）连接保留、
+    /// 除 #HELLO 外不再发命令、入站字节丢弃，由界面提示“固件版本过旧”。
+    /// 完全没有应答不走这里，见连接后的重试循环。
     /// </summary>
     private void HandleHelloReply(string line)
     {
         string versionText = line["#HELLO".Length..].Trim();
+        int version = 0;
         bool accepted = versionText.Length is > 0 and <= 3 &&
-                        int.TryParse(versionText, NumberStyles.None, CultureInfo.InvariantCulture, out int version) &&
-                        version == RequiredProtocolVersion;
+                        int.TryParse(versionText, NumberStyles.None, CultureInfo.InvariantCulture, out version) &&
+                        version is >= MinimumProtocolVersion and <= RequiredProtocolVersion;
         if (!accepted)
         {
             string shown = line.Length > 24 ? line[..24] + "…" : line;
@@ -782,10 +836,14 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             return;
         }
 
-        // 先开二进制再记版本：发送门禁看到版本 3 时，读循环必然已经按帧解析
+        // 先开二进制再记版本：发送门禁看到版本时才放行，读循环必然已经按帧解析
         _binaryMode = true;
-        _protocolVersion = RequiredProtocolVersion;
-        EmitLog(LogLevel.Info, "设备支持 Phase 1 二进制帧（协议 v3）");
+        _protocolVersion = version;
+        EmitLog(
+            LogLevel.Info,
+            version >= 4
+                ? "设备支持 Phase 1 二进制帧（协议 v4：OLED 开关 / 设备请求 / 时间表状态）"
+                : "设备支持 Phase 1 二进制帧（协议 v3 旧固件降级：OLED 开关与设备请求不可用）");
 
         // #GET 挪到握手成功之后；读循环不能等 IO 锁，放到线程池去发
         _ = Task.Run(async () =>
@@ -812,7 +870,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         _firmwareRejected = true;
         EmitLog(
             LogLevel.Warning,
-            $"固件版本过旧，请先升级固件（{detail}，本程序需要协议 v{RequiredProtocolVersion}）；已停止下发指令，连接保留");
+            $"固件版本不受支持，请升级固件（{detail}，本程序接受协议 v{MinimumProtocolVersion}–v{RequiredProtocolVersion}）；已停止下发指令，连接保留");
         FirmwareRejected?.Invoke();
     }
 
@@ -1017,6 +1075,17 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         sb.Append("|ssmart").Append(state.SchedSmart ? 1 : 0);
         sb.Append("|cal").Append(state.Calibration);
         sb.Append("|src").Append(state.LastSource);
+        // v4 显示状态；设备请求（kseq）不放进签名，避免 2 秒窗口内每帧都刷一条状态日志
+        sb.Append("|oled").Append(state.DisplayOn ? 1 : 0);
+        sb.Append("|smaster").Append(state.ScheduleMasterOn switch { true => 1, false => 0, _ => -1 });
+        sb.Append("|sstate").Append(state.ScheduleState switch
+        {
+            DeviceScheduleState.Off => "off",
+            DeviceScheduleState.Idle => "idle",
+            DeviceScheduleState.Active => "active",
+            DeviceScheduleState.Yielded => "yielded",
+            _ => "?"
+        });
         sb.Append('|');
         sb.Append(state.SlotCount);
         foreach (CoolerSlotState slot in state.Slots)
@@ -1068,6 +1137,23 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             addOns.Add("测底噪 AMBIENT");
         }
 
+        if (state.ScheduleState != DeviceScheduleState.Unknown)
+        {
+            addOns.Add(state.ScheduleState switch
+            {
+                DeviceScheduleState.Off => "时间表关",
+                DeviceScheduleState.Idle => "时间表空闲",
+                DeviceScheduleState.Active => "时间表接管",
+                DeviceScheduleState.Yielded => "时间表已让出",
+                _ => "时间表状态未知"
+            });
+        }
+
+        if (!state.DisplayOn)
+        {
+            addOns.Add("屏幕关闭");
+        }
+
         string addOnText = addOns.Count > 0 ? string.Join(" + ", addOns) : "无";
         string source = state.LastSource == 'k' ? "设备按键" : "电脑";
         return $"基础 {basis} · 附加 {addOnText} · 输出 {state.Duty}% · 来源 {source}";
@@ -1102,7 +1188,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             return false;
         }
 
-        // 协议 v3 新增字段：缺失或越界都按解析失败处理，整帧丢弃
+        // 协议 v3 的必填字段：缺失或越界都按解析失败处理，整帧丢弃（v4 可选字段在下面单独宽松解析）
         if (!map.TryGetValue("man", out string? manText) ||
             !int.TryParse(manText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int manualDuty) ||
             manualDuty is < 0 or > 100)
@@ -1185,6 +1271,20 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
 
         bool pcConnected = map.TryGetValue("pc", out string? pcText) && pcText == "1";
 
+        // 协议 v4 的可选字段：v3 旧固件没有这些键，缺字段不能导致整帧失败；
+        // 字段存在但格式不对也按缺省处理（v3 降级时屏幕本来就是点亮的）。
+        bool displayOn = TryParseOptionalFlag(map, "oled", fallback: true);
+        bool? scheduleMaster = null;
+        if (map.TryGetValue("smaster", out string? masterText) &&
+            int.TryParse(masterText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int masterFlag) &&
+            masterFlag is 0 or 1)
+        {
+            scheduleMaster = masterFlag == 1;
+        }
+
+        DeviceScheduleState scheduleState = TryParseOptionalScheduleState(map);
+        DeviceRequest? request = TryParseRequest(map);
+
         state = new CoolerDeviceState
         {
             IsManual = isManual,
@@ -1203,10 +1303,80 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             PeriodSeconds = period,
             OffDuty = offDuty,
             PcConnected = pcConnected,
+            DisplayOn = displayOn,
+            ScheduleMasterOn = scheduleMaster,
+            ScheduleState = scheduleState,
+            Request = request,
             UpdatedAt = DateTime.Now
         };
         return true;
     }
+
+    /// <summary>可选 0/1 开关：字段不存在或格式不对都返回 fallback，不丢整帧。</summary>
+    private static bool TryParseOptionalFlag(Dictionary<string, string> map, string key, bool fallback)
+    {
+        if (!map.TryGetValue(key, out string? text))
+        {
+            return fallback;
+        }
+
+        return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int flag)
+            ? flag switch { 0 => false, 1 => true, _ => fallback }
+            : fallback;
+    }
+
+    /// <summary>sstate=off|idle|active|yielded；缺失或未知都返回 Unknown。</summary>
+    private static DeviceScheduleState TryParseOptionalScheduleState(Dictionary<string, string> map)
+    {
+        if (!map.TryGetValue("sstate", out string? text))
+        {
+            return DeviceScheduleState.Unknown;
+        }
+
+        return text.ToLowerInvariant() switch
+        {
+            "off" => DeviceScheduleState.Off,
+            "idle" => DeviceScheduleState.Idle,
+            "active" => DeviceScheduleState.Active,
+            "yielded" => DeviceScheduleState.Yielded,
+            _ => DeviceScheduleState.Unknown
+        };
+    }
+
+    /// <summary>
+    /// 设备请求：优先 kact+kseq，兼容等价的 req=action:seq；序号从 1 开始。
+    /// 字段不完整/动作非法时返回 null，不影响其它状态。
+    /// </summary>
+    private static DeviceRequest? TryParseRequest(Dictionary<string, string> map)
+    {
+        if (map.TryGetValue("kact", out string? action) &&
+            map.TryGetValue("kseq", out string? seqText) &&
+            int.TryParse(seqText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int kseq) &&
+            IsValidRequestAction(action) &&
+            kseq > 0)
+        {
+            return new DeviceRequest(action, kseq);
+        }
+
+        if (map.TryGetValue("req", out string? reqText))
+        {
+            int colon = reqText.IndexOf(':');
+            if (colon > 0 &&
+                IsValidRequestAction(reqText[..colon]) &&
+                int.TryParse(reqText[(colon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int reqSeq) &&
+                reqSeq > 0)
+            {
+                return new DeviceRequest(reqText[..colon], reqSeq);
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsValidRequestAction(string? action) =>
+        !string.IsNullOrWhiteSpace(action) &&
+        action.Length <= 24 &&
+        action.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-');
 
     /// <summary>只接受 0 或 1 的开关位。</summary>
     private static bool TryParseFlag(Dictionary<string, string> map, string key, out bool value)

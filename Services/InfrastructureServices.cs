@@ -43,6 +43,14 @@ public static class SettingsStore
                     {
                         loaded.NoiseMicrophoneId = string.Empty;
                     }
+                    loaded.LastComputerBaseCommand = loaded.LastComputerBaseCommand?.Trim() ?? string.Empty;
+                    // PWM 频率只接受 21–28 kHz；旧配置没有这个键时反序列化已是默认 25.0
+                    if (double.IsNaN(loaded.PwmFrequencyKilohertz) ||
+                        loaded.PwmFrequencyKilohertz < 21.0 ||
+                        loaded.PwmFrequencyKilohertz > 28.0)
+                    {
+                        loaded.PwmFrequencyKilohertz = 25.0;
+                    }
                     // 时间表让出键：去重、清理超过 8 天、最多 200 条（键随 config.json 保存）
                     loaded.NormalizeScheduleYields();
                     return loaded;
