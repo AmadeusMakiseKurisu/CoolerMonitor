@@ -256,7 +256,7 @@
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="∿" FontSize="15" VerticalAlignment="Center" HorizontalAlignment="Left" />
-                                    <TextBlock Grid.Column="1" Text="曲线与挡位" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="曲线与 GEAR" VerticalAlignment="Center" />
                                 </Grid>
                             </RadioButton>
 
@@ -578,7 +578,7 @@
                                                        VerticalAlignment="Center"
                                                        HorizontalAlignment="Right"
                                                        Margin="0,0,5,0"
-                                                       ToolTip="配置里定的风速：槽位取当前温度下的曲线值，挡位和手动取固定值，接管中取时段目标" />
+                                                       ToolTip="配置里定的风速：SLOT 取当前温度下的曲线值，GEAR 和 MANUAL 取固定值，接管中取时段目标" />
                                             <TextBlock x:Name="PresetRpmText"
                                                        Grid.Column="3"
                                                        Text="--"
@@ -622,7 +622,7 @@
                                                     Style="{StaticResource SmallSubtleButtonStyle}"
                                                     Content="编辑…"
                                                     Click="EditCurveButton_Click"
-                                                    ToolTip="打开调速曲线与槽位管理" />
+                                                    ToolTip="打开调速曲线与 SLOT 管理" />
                                         </Grid>
 
                                         <!-- 高级调控 -->
@@ -734,7 +734,7 @@
                                                     <ColumnDefinition Width="6" />
                                                     <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
-                                                <TextBlock Text="设备槽位与本地曲线库不一致"
+                                                <TextBlock Text="设备 SLOT 与本地曲线库不一致"
                                                            FontSize="10.5"
                                                            Foreground="#F59E0B"
                                                            VerticalAlignment="Center" />
@@ -784,8 +784,8 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel>
-                                <TextBlock Text="曲线与挡位" Style="{StaticResource PageTitleTextStyle}" />
-                                <TextBlock Text="5 点占空比曲线、自动槽位与手动挡位；RPM 仅作辅助预览，设备侧按占空比下发。"
+                                <TextBlock Text="曲线与 GEAR" Style="{StaticResource PageTitleTextStyle}" />
+                                <TextBlock Text="5 点占空比曲线、自动 SLOT 与 MANUAL GEAR；RPM 仅作辅助预览，设备侧按占空比下发。"
                                            Style="{StaticResource PageSubtitleTextStyle}" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -809,7 +809,7 @@
                                         Content="从设备导入"
                                         Margin="0,0,6,0"
                                         Click="CurveImportButton_Click"
-                                        ToolTip="把设备当前槽位曲线读回本地" />
+                                        ToolTip="把设备当前 SLOT 曲线读回本地" />
                                 <Button Style="{StaticResource SmallSubtleButtonStyle}"
                                         Content="同步到设备"
                                         Click="CurveSyncButton_Click"
@@ -840,20 +840,20 @@
                                                     <ColumnDefinition Width="*" />
                                                     <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
-                                                <TextBlock Text="槽位分配（设备模式顺序）"
+                                                <TextBlock Text="SLOT 分配（设备模式顺序）"
                                                            FontSize="11.5"
                                                            FontWeight="SemiBold"
                                                            Foreground="{DynamicResource TextPrimaryBrush}"
                                                            VerticalAlignment="Center" />
                                                 <Button Grid.Column="1"
                                                         Style="{StaticResource CurveRowButton}"
-                                                        Content="+ 槽位"
+                                                        Content="+ SLOT"
                                                         Click="AddSlotButton_Click"
-                                                        ToolTip="添加自动槽位（3–8 个，手动模式固定在最后）" />
+                                                        ToolTip="添加自动 SLOT（3–8 个，MANUAL 固定在最后）" />
                                             </Grid>
 
                                             <!-- 列头：与挡位页统一（序号、名称、占空比、RPM、应用、拖动；删除在卡片外） -->
-                                            <Grid Grid.Row="1" Margin="2,0,2,4">
+                                            <Grid Grid.Row="1" Margin="10,0,2,4">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*" />
                                                     <ColumnDefinition Width="26" />
@@ -898,16 +898,42 @@
                                                         <Setter Property="Margin" Value="0,0,0,5" />
                                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                                                         <Setter Property="Focusable" Value="False" />
+                                                        <!-- 只留 ContentPresenter：默认选中模板会在拖动后残留高亮，配合 0.35 透明度造成整列变暗（v3.3.2） -->
+                                                        <Setter Property="Template">
+                                                            <Setter.Value>
+                                                                <ControlTemplate TargetType="ListBoxItem">
+                                                                    <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" />
+                                                                </ControlTemplate>
+                                                            </Setter.Value>
+                                                        </Setter>
                                                     </Style>
                                                 </ListBox.ItemContainerStyle>
                                                 <ListBox.ItemTemplate>
                                                     <DataTemplate>
                                                         <Grid>
                                                             <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="8" />
                                                                 <ColumnDefinition Width="*" />
                                                                 <ColumnDefinition Width="Auto" />
                                                             </Grid.ColumnDefinitions>
-                                                            <Border Grid.Column="0"
+                                                            <!-- 行首活动条：绿色 = 当前基础，浅绿 = 时间表接管目标（v3.3.2） -->
+                                                            <StackPanel Grid.Column="0"
+                                                                        Orientation="Horizontal"
+                                                                        VerticalAlignment="Stretch">
+                                                                <Border x:Name="SlotActiveBar"
+                                                                        Width="3"
+                                                                        CornerRadius="1.5"
+                                                                        Background="#34D399"
+                                                                        Margin="0,0,2,0"
+                                                                        Visibility="Collapsed" />
+                                                                <Border x:Name="SlotScheduleBar"
+                                                                        Width="3"
+                                                                        CornerRadius="1.5"
+                                                                        Background="#6EE7B7"
+                                                                        Visibility="Collapsed" />
+                                                            </StackPanel>
+                                                            <Border x:Name="SlotCard"
+                                                                    Grid.Column="1"
                                                                     Background="{DynamicResource SubtleSurfaceBrush}"
                                                                     BorderBrush="{DynamicResource CardBorderBrush}"
                                                                     BorderThickness="1"
@@ -939,7 +965,7 @@
                                                                              Style="{StaticResource CurveSlotNameBox}"
                                                                              Text="{Binding SlotName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                              LostFocus="SlotNameBox_LostFocus"
-                                                                             ToolTip="槽位名（ASCII，最多 8 字符，不可为 MANUAL）" />
+                                                                             ToolTip="SLOT 名（ASCII，最多 8 字符，不可为 MANUAL）" />
                                                                     <ComboBox Grid.Column="4"
                                                                               Style="{StaticResource CurveSlotCombo}"
                                                                               ItemsSource="{Binding Profiles, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
@@ -963,20 +989,20 @@
                                                                                Foreground="{DynamicResource TextMutedBrush}"
                                                                                VerticalAlignment="Center"
                                                                                Margin="8,0,0,0"
-                                                                               ToolTip="槽位曲线上最高点的占空比（预览）" />
+                                                                               ToolTip="SLOT 曲线上最高点的占空比（预览）" />
                                                                     <TextBlock Grid.Column="3"
                                                                                Text="{Binding CurveRpmText}"
                                                                                FontSize="10.5"
                                                                                Foreground="{DynamicResource TextMutedBrush}"
                                                                                VerticalAlignment="Center"
                                                                                Margin="8,0,0,0"
-                                                                               ToolTip="槽位曲线上最高点的 RPM（按占空比换算，仅预览）" />
+                                                                               ToolTip="SLOT 曲线上最高点的 RPM（按占空比换算，仅预览）" />
                                                                     <Button Grid.Column="5"
                                                                             Style="{StaticResource CurveRowButton}"
                                                                             Content="应用"
                                                                             Click="SlotApplyButton_Click"
                                                                             IsEnabled="{Binding DataContext.BaseApplyEnabled, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
-                                                                            ToolTip="把基础切换到该槽位（#MODE 序号）；智能开关保持；时间表接管中/校准中不可用" />
+                                                                            ToolTip="把基础切换到该 SLOT（#MODE 序号）；智能开关保持；时间表接管中/校准中不可用" />
                                                                     <Border Grid.Column="6"
                                                                             Width="26"
                                                                             Height="26"
@@ -994,21 +1020,33 @@
                                                             </Border>
 
                                                             <!-- 删除在卡片外：默认淡灰 −，第一次点变红色 ×，第二次才删除；无超时 -->
-                                                            <Button Grid.Column="1"
+                                                            <Button Grid.Column="2"
                                                                     Style="{StaticResource RowDeleteButton}"
                                                                     Content="{Binding DeleteLabel}"
                                                                     Tag="SlotDelete"
                                                                     Click="DeleteSlotButton_Click"
                                                                     Margin="4,0,0,0"
                                                                     VerticalAlignment="Center"
-                                                                    ToolTip="删除槽位（曲线保留在库中），至少保留 3 个；第一次点显示 ×，再点一次确认" />
+                                                                    ToolTip="删除 SLOT（曲线保留在库中），至少保留 3 个；正在使用（当前基础或时间表目标）时不可删除" />
                                                         </Grid>
+                                                        <DataTemplate.Triggers>
+                                                            <!-- 选中行指示：默认 ListBoxItem 模板已去掉，用高亮描边标出当前正在编辑的槽位（v3.3.2） -->
+                                                            <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType={x:Type ListBoxItem}}}" Value="True">
+                                                                <Setter TargetName="SlotCard" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsActiveBase}" Value="True">
+                                                                <Setter TargetName="SlotActiveBar" Property="Visibility" Value="Visible" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsScheduleTarget}" Value="True">
+                                                                <Setter TargetName="SlotScheduleBar" Property="Visibility" Value="Visible" />
+                                                            </DataTrigger>
+                                                        </DataTemplate.Triggers>
                                                     </DataTemplate>
                                                 </ListBox.ItemTemplate>
                                             </ListBox>
 
                                             <TextBlock Grid.Row="3"
-                                                       Text="槽位 = 设备自动模式；槽位名会显示在 OLED 的 Mode 行。拖动右侧三线调整顺序，手动模式固定在最后。"
+                                                       Text="SLOT = 设备自动模式；SLOT 名会显示在 OLED 的 Mode 行。拖动右侧三线调整顺序，MANUAL 固定在最后。"
                                                        FontSize="10"
                                                        Foreground="{DynamicResource TextMutedBrush}"
                                                        TextWrapping="Wrap"
@@ -1090,7 +1128,7 @@
                                                             Style="{StaticResource CurveRowButton}"
                                                             Content="删除"
                                                             Click="DeleteCurveButton_Click"
-                                                            ToolTip="二次点击确认删除；占用该曲线的槽位会改分配到其他曲线" />
+                                                            ToolTip="二次点击确认删除；占用该曲线的 SLOT 会改分配到其他曲线" />
                                                 </StackPanel>
                                             </Grid>
 
@@ -1239,12 +1277,12 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Orientation="Horizontal">
-                                                <TextBlock Text="挡位"
+                                                <TextBlock Text="GEAR"
                                                            FontSize="11.5"
                                                            FontWeight="SemiBold"
                                                            Foreground="{DynamicResource TextPrimaryBrush}"
                                                            VerticalAlignment="Center" />
-                                                <TextBlock Text="PC 手动预设：点“应用”把基础设为该挡位并发送 #BASE，智能或时间表可以叠在上面，不占用设备自动槽位"
+                                                <TextBlock Text="PC MANUAL 预设：点“应用”把基础设为该 GEAR 并发送 #BASE，智能或时间表可以叠在上面，不占用设备自动 SLOT"
                                                            FontSize="10"
                                                            Foreground="{DynamicResource TextMutedBrush}"
                                                            VerticalAlignment="Center"
@@ -1252,12 +1290,12 @@
                                             </StackPanel>
                                             <Button Grid.Column="1"
                                                     Style="{StaticResource CurveRowButton}"
-                                                    Content="+ 挡位"
+                                                    Content="+ GEAR"
                                                     Click="AddGearButton_Click"
-                                                    ToolTip="添加一个手动挡位（最多 8 个）" />
+                                                    ToolTip="添加一个 MANUAL GEAR（最多 8 个）" />
                                         </Grid>
 
-                                        <Grid Grid.Row="1" Margin="2,0,2,4">
+                                        <Grid Grid.Row="1" Margin="10,0,2,4">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="26" />
@@ -1292,10 +1330,27 @@
                                                 <DataTemplate>
                                                     <Grid>
                                                         <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="8" />
                                                             <ColumnDefinition Width="*" />
                                                             <ColumnDefinition Width="Auto" />
                                                         </Grid.ColumnDefinitions>
-                                                        <Border Grid.Column="0"
+                                                        <!-- 行首活动条：绿色 = 当前基础，浅绿 = 时间表接管目标（v3.3.2） -->
+                                                        <StackPanel Grid.Column="0"
+                                                                    Orientation="Horizontal"
+                                                                    VerticalAlignment="Stretch">
+                                                            <Border x:Name="GearActiveBar"
+                                                                    Width="3"
+                                                                    CornerRadius="1.5"
+                                                                    Background="#34D399"
+                                                                    Margin="0,0,2,0"
+                                                                    Visibility="Collapsed" />
+                                                            <Border x:Name="GearScheduleBar"
+                                                                    Width="3"
+                                                                    CornerRadius="1.5"
+                                                                    Background="#6EE7B7"
+                                                                    Visibility="Collapsed" />
+                                                        </StackPanel>
+                                                        <Border Grid.Column="1"
                                                                 Background="{DynamicResource SubtleSurfaceBrush}"
                                                                 BorderBrush="{DynamicResource CardBorderBrush}"
                                                                 BorderThickness="1"
@@ -1344,14 +1399,14 @@
                                                                         Content="应用"
                                                                         Click="GearApplyButton_Click"
                                                                         IsEnabled="{Binding DataContext.BaseApplyEnabled, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
-                                                                        ToolTip="把基础设为该挡位并发送 #BASE 序号 风速；智能开着也能用，时间表接管中/校准中不可用" />
+                                                                        ToolTip="把基础设为该 GEAR 并发送 #BASE 序号 风速；智能开着也能用，时间表接管中/校准中不可用" />
                                                                 <Border Grid.Column="6"
                                                                         Width="26"
                                                                         Height="26"
                                                                         Background="Transparent"
                                                                         Cursor="SizeAll"
                                                                         Tag="GearDragHandle"
-                                                                        ToolTip="拖动调整挡位顺序">
+                                                                        ToolTip="拖动调整 GEAR 顺序">
                                                                     <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
                                                                         <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
                                                                         <Border Width="14" Height="1.5" CornerRadius="0.75" Background="{DynamicResource TextMutedBrush}" Margin="0,1" />
@@ -1362,15 +1417,23 @@
                                                         </Border>
 
                                                         <!-- 删除在卡片外：默认淡灰 −，第一次点变红色 ×，第二次才删除；无超时 -->
-                                                        <Button Grid.Column="1"
+                                                        <Button Grid.Column="2"
                                                                 Style="{StaticResource RowDeleteButton}"
                                                                 Content="{Binding DeleteLabel}"
                                                                 Tag="GearDelete"
                                                                 Click="GearDeleteButton_Click"
                                                                 Margin="4,0,0,4"
                                                                 VerticalAlignment="Center"
-                                                                ToolTip="删除该挡位（至少保留 1 个）；第一次点显示 ×，再点一次确认" />
+                                                                ToolTip="删除该 GEAR（至少保留 1 个）；第一次点显示 ×，再点一次确认" />
                                                     </Grid>
+                                                    <DataTemplate.Triggers>
+                                                        <DataTrigger Binding="{Binding IsActiveBase}" Value="True">
+                                                            <Setter TargetName="GearActiveBar" Property="Visibility" Value="Visible" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding IsScheduleTarget}" Value="True">
+                                                            <Setter TargetName="GearScheduleBar" Property="Visibility" Value="Visible" />
+                                                        </DataTrigger>
+                                                    </DataTemplate.Triggers>
                                                 </DataTemplate>
                                             </ItemsControl.ItemTemplate>
                                         </ItemsControl>
@@ -1678,7 +1741,7 @@
                                                     CornerRadius="8"
                                                     Padding="10,8"
                                                     Margin="0,14,0,0">
-                                                <TextBlock Text="说明：PC 端负责目标温度、迟滞、尖峰过滤、升降速限制与 ±10% 学习偏移，结果作为占空比下发，叠在设备当前的基础之上。基准取设备当前的基础：槽位按曲线在当前温度下的值，挡位和手动按固定风速；换基础不影响智能开关。智能页只编辑全局策略；某个基础要不同的目标/策略时，在下方“基础覆盖”里单独设置。"
+                                                <TextBlock Text="说明：PC 端负责目标温度、迟滞、尖峰过滤、升降速限制与 ±10% 学习偏移，结果作为占空比下发，叠在设备当前的基础之上。基准取设备当前的基础：SLOT 按曲线在当前温度下的值，GEAR 和 MANUAL 按固定风速；换基础不影响智能开关。智能页只编辑全局策略；某个基础要不同的目标/策略时，在下方“基础覆盖”里单独设置。"
                                                            FontSize="10.5"
                                                            Foreground="{DynamicResource TextMutedBrush}"
                                                            TextWrapping="Wrap"
@@ -1698,7 +1761,7 @@
                                                        FontWeight="SemiBold"
                                                        Foreground="{DynamicResource TextPrimaryBrush}" />
                                             <TextBlock x:Name="SmartOverrideSummaryText"
-                                                       Text="未做覆盖的槽位/挡位/手动都继承全局策略；覆盖只含目标温度与策略，不改变智能开关。"
+                                                       Text="未做覆盖的 SLOT / GEAR / MANUAL 都继承全局策略；覆盖只含目标温度与策略，不改变智能开关。"
                                                        FontSize="10.5"
                                                        Foreground="{DynamicResource TextMutedBrush}"
                                                        TextWrapping="Wrap"
@@ -1734,7 +1797,7 @@
                                                           SelectedValuePath="Key"
                                                           ItemsSource="{Binding SmartOverrideBases}"
                                                           SelectionChanged="SmartOverrideBase_SelectionChanged"
-                                                          ToolTip="选择要编辑的槽位/挡位/手动。槽位按位置各自独立（同一条曲线绑定到两个槽位也分别设置）；挡位按稳定身份，拖动重排后仍是同一个挡位">
+                                                          ToolTip="选择要编辑的 SLOT / GEAR / MANUAL。SLOT 按位置各自独立（同一条曲线绑定到两个 SLOT 也分别设置）；GEAR 按稳定身份，拖动重排后仍是同一个 GEAR">
                                                     <ComboBox.ItemTemplate>
                                                         <DataTemplate>
                                                             <TextBlock Text="{Binding Display}"
@@ -2068,7 +2131,7 @@
                                             <TextBlock Grid.Column="3" Text="星期（一 二 三 四 五 六 日）" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
                                             <TextBlock Grid.Column="4" Text="开始" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
                                             <TextBlock Grid.Column="6" Text="结束" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
-                                            <TextBlock Grid.Column="7" Text="目标（槽位 / 挡位）" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="6,0" />
+                                            <TextBlock Grid.Column="7" Text="目标（SLOT / GEAR）" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="6,0" />
                                             <TextBlock Grid.Column="8" Text="智能" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" ToolTip="本时段智能三态：继承 = 跟随全局开关，强制开/强制关 = 覆盖全局；时段不保存独立策略与学习状态" />
                                         </Grid>
 
@@ -2257,7 +2320,7 @@
                                         </ItemsControl>
 
                                         <TextBlock x:Name="ScheduleEmptyText"
-                                                   Text="还没有时段。点右上角“+ 时间段”创建一条（默认工作日 08:00–18:00，目标为第一个槽位，排在列表末尾）。"
+                                                   Text="还没有时段。点右上角“+ 时间段”创建一条（默认工作日 08:00–18:00，目标为第一个 SLOT，排在列表末尾）。"
                                                    FontSize="11.5"
                                                    Foreground="{DynamicResource TextMutedBrush}"
                                                    TextAlignment="Center"
@@ -2888,7 +2951,7 @@
                                                            FontSize="12"
                                                            FontWeight="Medium"
                                                            Foreground="{DynamicResource TextPrimaryBrush}" />
-                                                <TextBlock Text="曲线与挡位 · SmartControl · 时间表 · 噪音校准"
+                                                <TextBlock Text="曲线与 GEAR · SmartControl · 时间表 · 噪音校准"
                                                            FontSize="10.5"
                                                            Foreground="{DynamicResource TextMutedBrush}"
                                                            TextWrapping="Wrap"

@@ -12,8 +12,8 @@ public static class AppInfo
     public static string Version =>
         $"{AssemblyVersion.Major}.{AssemblyVersion.Minor}.{Math.Max(AssemblyVersion.Build, 0)}";
 
-    /// <summary>界面展示的短版本号，例如 v3.0。</summary>
-    public static string DisplayVersion => $"v{AssemblyVersion.Major}.{AssemblyVersion.Minor}";
+    /// <summary>界面展示的版本号，例如 v3.3.2（与程序集/ csproj 的 Version 一致，能区分补丁号）。</summary>
+    public static string DisplayVersion => $"v{Version}";
 }
 
 public enum DataSourceMode
@@ -155,6 +155,24 @@ public sealed class AppSettings
     /// 旧配置没有这个键时默认 25.0 kHz。设备上的 #STATE freq 只用于内部同步，不再用 Hz 编辑。
     /// </summary>
     public double PwmFrequencyKilohertz { get; set; } = 25.0;
+
+    /// <summary>
+    /// 预设风速（手动基础占空比，0–100%）。null = 未设置，跟随设备；旧 config.json 没有这个键时保持 null。
+    /// 断开连接时拖预设风速条只写这里，重连对账按它下发（当前基础是 MANUAL 时才应用）。
+    /// </summary>
+    public int? ManualPresetDutyPercent { get; set; }
+
+    /// <summary>
+    /// 关闭（0%）时的占空比（0–100%）。null = 未设置，跟随设备；旧 config.json 没有这个键时保持 null。
+    /// 断开连接时改它只写这里，重连对账按它下发。
+    /// </summary>
+    public int? OffDutyPercent { get; set; }
+
+    /// <summary>
+    /// 调速周期（秒，1–60）。null = 未设置，跟随设备；旧 config.json 没有这个键时保持 null。
+    /// 断开连接时改它只写这里，重连对账按它下发。
+    /// </summary>
+    public int? SmartPeriodSeconds { get; set; }
 
     /// <summary>
     /// 电脑最后一次成功下发的基础指令（"#MODE 2" / "#MODE M" / "#BASE 3 60"）。重连/重启后按它恢复电脑端基础

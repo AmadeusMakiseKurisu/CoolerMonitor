@@ -58,7 +58,7 @@ public static class ScheduleTarget
         {
             if (library is null)
             {
-                return $"槽位 {number}";
+                return $"SLOT {number}";
             }
 
             if (number <= library.Slots.Count)
@@ -67,21 +67,21 @@ public static class ScheduleTarget
                 CurveProfile? profile = library.GetProfile(slot.ProfileId);
                 // 槽位名和曲线名相同时只显示一次，避免“QUIET（QUIET）”
                 return profile is null || string.Equals(profile.Name, slot.Name, StringComparison.Ordinal)
-                    ? $"槽位 {number} · {slot.Name}"
-                    : $"槽位 {number} · {slot.Name}（{profile.Name}）";
+                    ? $"SLOT {number} · {slot.Name}"
+                    : $"SLOT {number} · {slot.Name}（{profile.Name}）";
             }
 
-            return $"槽位 {number}（不存在）";
+            return $"SLOT {number}（不存在）";
         }
 
         if (library is null)
         {
-            return $"挡位 {number}";
+            return $"GEAR {number}";
         }
 
         GearProfile? gear = library.Gears.FirstOrDefault(g => g.No == number);
         return gear is null
-            ? $"挡位 {number}（不存在）"
-            : $"挡位 {number} · {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM）";
+            ? $"GEAR {number}（不存在）"
+            : $"GEAR {number} · {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM）";
     }
 }

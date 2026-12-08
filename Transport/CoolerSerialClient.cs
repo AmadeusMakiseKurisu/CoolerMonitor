@@ -428,6 +428,22 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             : Task.FromResult(false);
 
     /// <summary>
+    /// 电脑暂停推送温度（协议 v4 v3.3.2 的 #PAUSE 1/0，走 ACK）。
+    /// 只有 v4 固件、且设备状态帧里出现过 paused= 字段（<see cref="SupportsPause"/>）才发送；
+    /// 旧固件既没有这条命令也不会回显 paused，直接返回 false，界面据此不发、不改设备。
+    /// </summary>
+    public Task<bool> SendPauseAsync(bool paused, CancellationToken ct = default) =>
+        SupportsFirmwareV4 && SupportsPause
+            ? SendCommandAsync("#PAUSE " + (paused ? "1" : "0"), ct)
+            : Task.FromResult(false);
+
+    /// <summary>
+    /// 设备是否支持 #PAUSE：以最近一帧 #STATE 是否带 paused= 为准（v4 v3.3.2 起）。
+    /// 帧里没有这个字段（v3 / v4 旧固件）时为 false，表示旧固件不支持暂停命令。
+    /// </summary>
+    public bool SupportsPause => LastDeviceState?.Paused.HasValue == true;
+
+    /// <summary>
     /// 时间表时钟状态（#SSTATE）。设备只按 sstate 画图标并原样回显；v3 固件没有这条命令，直接返回 false。
     /// 用固件文档明确支持的 key=value 写法（sstate=active smaster=1），不要用裸位置参数：
     /// 固件解析器对位置参数的支持是后加的，key=value 才是协议里写明的形式，避免旧固件整条 NAK。
@@ -1077,6 +1093,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         sb.Append("|src").Append(state.LastSource);
         // v4 显示状态；设备请求（kseq）不放进签名，避免 2 秒窗口内每帧都刷一条状态日志
         sb.Append("|oled").Append(state.DisplayOn ? 1 : 0);
+        sb.Append("|paused").Append(state.Paused switch { true => 1, false => 0, _ => -1 });
         sb.Append("|smaster").Append(state.ScheduleMasterOn switch { true => 1, false => 0, _ => -1 });
         sb.Append("|sstate").Append(state.ScheduleState switch
         {
@@ -1099,25 +1116,25 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         return sb.ToString();
     }
 
-    /// <summary>状态变化日志用：写明基础（槽位 / 挡位 / 手动）、附加（智能、时间表、校准）、输出和来源。</summary>
+    /// <summary>状态变化日志用：写明基础（SLOT / GEAR / MANUAL）、附加（智能、时间表、校准、暂停）、输出和来源。</summary>
     private static string DescribeState(CoolerDeviceState state)
     {
         string basis;
         if (state.IsManual)
         {
             basis = state.GearNumber > 0
-                ? $"挡位 {state.GearNumber}（{state.ManualDuty}%）"
-                : $"手动 {state.ManualDuty}%";
+                ? $"GEAR {state.GearNumber}（{state.ManualDuty}%）"
+                : $"MANUAL {state.ManualDuty}%";
         }
         else
         {
             string slotName = state.SlotNumber >= 1 && state.SlotNumber <= state.Slots.Count
                 ? $" {state.Slots[state.SlotNumber - 1].Name}"
                 : string.Empty;
-            basis = $"槽位 {state.SlotNumber}/{state.SlotCount}{slotName}";
+            basis = $"SLOT {state.SlotNumber}/{state.SlotCount}{slotName}";
         }
 
-        var addOns = new List<string>(3);
+        var addOns = new List<string>(4);
         if (state.SmartOn)
         {
             addOns.Add("智能调节");
@@ -1152,6 +1169,11 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         if (!state.DisplayOn)
         {
             addOns.Add("屏幕关闭");
+        }
+
+        if (state.Paused == true)
+        {
+            addOns.Add("电脑暂停推送");
         }
 
         string addOnText = addOns.Count > 0 ? string.Join(" + ", addOns) : "无";
@@ -1283,6 +1305,16 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
         }
 
         DeviceScheduleState scheduleState = TryParseOptionalScheduleState(map);
+        // v3.3.2：paused=1/0 表示电脑已暂停推送。缺失（v3/旧 v4 固件）保持 null = 不支持暂停命令，
+        // 不能当成 false，否则老固件会被误判为“已确认未暂停”而收到它不认识的 #PAUSE。
+        bool? paused = null;
+        if (map.TryGetValue("paused", out string? pausedText) &&
+            int.TryParse(pausedText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pausedFlag) &&
+            pausedFlag is 0 or 1)
+        {
+            paused = pausedFlag == 1;
+        }
+
         DeviceRequest? request = TryParseRequest(map);
 
         state = new CoolerDeviceState
@@ -1306,6 +1338,7 @@ public sealed partial class CoolerSerialClient : IAsyncDisposable
             DisplayOn = displayOn,
             ScheduleMasterOn = scheduleMaster,
             ScheduleState = scheduleState,
+            Paused = paused,
             Request = request,
             UpdatedAt = DateTime.Now
         };

@@ -66,6 +66,12 @@ public partial class MainWindow : Window
     private DateTime _dutyLocalEditUntil;
     private DateTime _offDutyLocalEditUntil;
 
+    // v3.3.2 离线高级调控：断开时编辑先存 config.json，重连对账按保存值下发。
+    // 这些标记在“保存值还没和设备对过账”时为 true，避免设备状态帧把本地编辑盖掉。
+    private bool _offDutySyncPending;
+    private bool _periodSyncPending;
+    private bool _manualPresetSyncPending;
+
     // 开机启动配置页（原 StartupConfigDialog 内容）
     private readonly string _startupExePath;
     private readonly string _startupScript;
@@ -265,10 +271,16 @@ public partial class MainWindow : Window
     /// <summary>
     /// 记下电脑端最后下发的基础并持久化到 config.json（重启后第一次连接也能按 20.2 恢复）；
     /// 传 null 表示清除（设备端风速长按 0/100 后不再由电脑端基础覆盖）。
+    /// 自定义 MANUAL 基础同时更新预设风速（v3.3.2），让“预设 = 电脑端手动基准”，重连对账用同一个值。
     /// </summary>
     private void SetComputerBase(ComputerBase? value)
     {
         _computerBase = value;
+        if (value is { Manual: true, GearNumber: 0, Duty: >= 0 } manualBase)
+        {
+            _settings.ManualPresetDutyPercent = manualBase.Duty;
+        }
+
         string text = value?.Command ?? string.Empty;
         if (string.Equals(_settings.LastComputerBaseCommand, text, StringComparison.Ordinal))
         {
@@ -309,7 +321,7 @@ public partial class MainWindow : Window
             SetComputerBase(null);
             AppendLog(
                 LogLevel.Warning,
-                $"连接对账：已保存的电脑端基础（{baseCommand.Command}）超出当前槽位表，已丢弃");
+                $"连接对账：已保存的电脑端基础（{baseCommand.Command}）超出当前 SLOT 表，已丢弃");
             return;
         }
 
@@ -319,7 +331,7 @@ public partial class MainWindow : Window
             SetComputerBase(null);
             AppendLog(
                 LogLevel.Warning,
-                $"连接对账：已保存的电脑端基础（{baseCommand.Command}）对应的挡位已不存在，已丢弃");
+                $"连接对账：已保存的电脑端基础（{baseCommand.Command}）对应的 GEAR 已不存在，已丢弃");
             return;
         }
 
@@ -460,7 +472,7 @@ public partial class MainWindow : Window
     public string AppTitleWithVersion => $"压风式散热器助手 {AppVersionText}";
 
     public string ScheduleSubtitleText =>
-        $"按星期与时段接管设备基础，目标可以是自动槽位或手动挡位；每个时段只选智能三态（继承全局/强制开/强制关），不再复制完整策略；支持跨午夜，设备离线时只记录待应用；最多 {ScheduleEntry.MaxEntries} 条。";
+        $"按星期与时段接管设备基础，目标可以是自动 SLOT 或 MANUAL GEAR；每个时段只选智能三态（继承全局/强制开/强制关），不再复制完整策略；支持跨午夜，设备离线时只记录待应用；最多 {ScheduleEntry.MaxEntries} 条。";
 
     public string ScheduleAddToolTip => $"最多 {ScheduleEntry.MaxEntries} 条时段";
 
@@ -500,6 +512,11 @@ public partial class MainWindow : Window
 
         // 重启后第一次连接也按电脑端最后下发的基础恢复（20.2）；空/非法命令不恢复
         _computerBase = ComputerBase.Parse(_settings.LastComputerBaseCommand);
+
+        // 保存过的高级调控值在首帧对账前优先显示；pending 在 ReconcileAdvancedControlsAsync 里清掉
+        _offDutySyncPending = _settings.OffDutyPercent.HasValue;
+        _periodSyncPending = _settings.SmartPeriodSeconds.HasValue;
+        _manualPresetSyncPending = _settings.ManualPresetDutyPercent.HasValue;
 
         InitializeComponent();
         DataContext = this;
@@ -1281,6 +1298,8 @@ public partial class MainWindow : Window
                 DutyValueText.Text = _actualDutyCycle is int lastActual ? $"实际 {lastActual}%" : "实际 --";
                 SetRpmDisplays(_actualDutyCycle, _actualRpm);
                 SetBaseDutySliderValue(0);
+                // 断开后显示保存的预设风速/关闭占空比/周期/频率，供离线编辑（v3.3.2）
+                ApplySavedAdvancedControlValues();
                 _lastSmartSentDuty = null;
                 _lastSmartDecision = null;
                 _baseDutyDragging = false;
@@ -1298,6 +1317,8 @@ public partial class MainWindow : Window
         }
 
         UpdateControlAvailability();
+        UpdateHeaderStatus();
+        UpdateRowActivityIndicators();
         UpdateSyncBadge();
         UpdateSyncBanner();
         UpdateCurveRow();
@@ -1305,6 +1326,32 @@ public partial class MainWindow : Window
         UpdateCurvePageLive();
         UpdateSmartUi();
         UpdateScheduleUi();
+    }
+
+    /// <summary>
+    /// 顶栏状态点（v3.3.2）：暂停推送时变次色并写“已暂停 · 仅本地监测”，恢复后自动复原成绿色“已连接 · 端口”。
+    /// 非连接态的表头由 <see cref="UpdateConnectionUi"/> 自己写，这里只在已连接时覆盖。
+    /// </summary>
+    private void UpdateHeaderStatus()
+    {
+        if (_serialClient.State != ConnectionState.Connected)
+        {
+            return;
+        }
+
+        if (_isPaused)
+        {
+            HeaderStatusText.Text = "已暂停 · 仅本地监测";
+            HeaderStatusDot.Fill = new SolidColorBrush(Color.FromRgb(100, 116, 139));
+            HeaderStatusBadge.Background = new SolidColorBrush(Color.FromArgb(26, 100, 116, 139));
+            HeaderStatusBadge.BorderBrush = new SolidColorBrush(Color.FromArgb(64, 100, 116, 139));
+            return;
+        }
+
+        HeaderStatusText.Text = $"已连接 · {_serialClient.ActivePortName}";
+        HeaderStatusDot.Fill = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+        HeaderStatusBadge.Background = new SolidColorBrush(Color.FromArgb(30, 16, 185, 129));
+        HeaderStatusBadge.BorderBrush = new SolidColorBrush(Color.FromArgb(90, 16, 185, 129));
     }
 
     /// <summary>固件握手被拒（版本不在 v3–v4）：连接保留，徽标常驻显示“固件过旧”，并提示一次升级固件。</summary>
@@ -1375,20 +1422,26 @@ public partial class MainWindow : Window
         _syncingFromState = true;
         try
         {
-            if (!_baseDutyDragging && DateTime.Now >= _dutyLocalEditUntil && !_dutyDebounceTimer.IsEnabled)
+            // 本地改过、还没和设备对过账的值（v3.3.2 离线高级调控）：不要被设备旧值盖掉
+            if (!_manualPresetSyncPending &&
+                !_baseDutyDragging &&
+                DateTime.Now >= _dutyLocalEditUntil &&
+                !_dutyDebounceTimer.IsEnabled)
             {
                 SetBaseDutySliderValue(ResolveBaseDutyForDisplay());
             }
 
             DutyValueText.Text = $"实际 {state.Duty}%";
             SetRpmDisplays(state.Duty, _actualRpm);
-            if (DateTime.Now >= _offDutyLocalEditUntil && !_offDutyDebounceTimer.IsEnabled)
+            if (!_offDutySyncPending &&
+                DateTime.Now >= _offDutyLocalEditUntil &&
+                !_offDutyDebounceTimer.IsEnabled)
             {
                 OffDutySlider.Value = state.OffDuty;
                 OffDutyValueText.Text = $"{state.OffDuty}%";
             }
 
-            if (!PeriodTextBox.IsKeyboardFocusWithin)
+            if (!_periodSyncPending && !PeriodTextBox.IsKeyboardFocusWithin)
             {
                 PeriodTextBox.Text = state.PeriodSeconds.ToString(CultureInfo.InvariantCulture);
             }
@@ -1446,12 +1499,55 @@ public partial class MainWindow : Window
         UpdateSmartUi();
         UpdateScheduleUi();
         UpdateOledUi();
+        UpdateRowActivityIndicators();
         _ = SyncScheduleDisplayStateAsync();
+    }
+
+    /// <summary>
+    /// 槽位/挡位行首活动条（v3.3.2）：当前基础标绿，时间表接管目标标浅绿。
+    /// 接管目标只取 _scheduleOccurrence（电脑认可的接管），不看设备残留的 sched；
+    /// 基础在接管中仍按设备实际基础标出。
+    /// </summary>
+    private void UpdateRowActivityIndicators()
+    {
+        int activeSlot = _deviceState is { IsManual: false, SlotNumber: >= 1 } slotState ? slotState.SlotNumber : 0;
+        int activeGear = _deviceState is { IsManual: true, GearNumber: > 0 } gearState ? gearState.GearNumber : 0;
+
+        int takeoverSlot = 0;
+        int takeoverGear = 0;
+        if (_scheduleOccurrence is { } current &&
+            !current.Entry.TargetMissing &&
+            ScheduleTarget.TryParse(current.Entry.Target, out ScheduleTargetKind kind, out int targetNumber))
+        {
+            if (kind == ScheduleTargetKind.Slot)
+            {
+                takeoverSlot = targetNumber;
+            }
+            else
+            {
+                takeoverGear = targetNumber;
+            }
+        }
+
+        for (int i = 0; i < CurveSlots.Count; i++)
+        {
+            SlotRowViewModel row = CurveSlots[i];
+            row.IsActiveBase = activeSlot == i + 1;
+            row.IsScheduleTarget = takeoverSlot == i + 1;
+        }
+
+        foreach (GearProfile gear in _library.Gears)
+        {
+            gear.IsActiveBase = activeGear == gear.No;
+            gear.IsScheduleTarget = takeoverGear == gear.No;
+        }
     }
 
     /// <summary>
     /// 设备端引起的变化（E5、E6）：只有基础、时间表接管或校准字段相对上一帧变了、来源是按键、
     /// 并且电脑没有在途的控制命令时才算设备端操作。调速键连按只更新同一条提示。
+    /// v3.3.2：暂停推送期间设备端的任何修改都不同步到主机端（不写 config.json、不让出、不弹通知），
+    /// 只在日志里记一条“暂停中，设备修改已忽略”；恢复后按电脑状态覆盖（21.5/21.6）。
     /// </summary>
     private void HandleDeviceSideChanges(DeviceFrameMark? previous, CoolerDeviceState state)
     {
@@ -1467,19 +1563,58 @@ public partial class MainWindow : Window
                            last.ManualDuty != state.ManualDuty ||
                            last.GearNumber != state.GearNumber;
 
-        // 设备模式键长按改了 OLED：PC 同步持久化（PC 自己下发的回显窗口内不算设备操作；校准强制点亮不算）
-        if (last.DisplayOn != state.DisplayOn &&
-            DateTime.Now >= _oledCommandEchoUntil &&
-            !_noiseCalibrationRunning)
+        // 设备模式键长按改了 OLED：PC 自己下发的回显窗口内不算设备操作；校准强制点亮不算
+        bool displayChanged = last.DisplayOn != state.DisplayOn &&
+                              DateTime.Now >= _oledCommandEchoUntil &&
+                              !_noiseCalibrationRunning;
+
+        // 时间表接管被结束（sched 1→0）
+        bool schedEnded = last.SchedOn && !state.SchedOn;
+
+        // 暂停推送期间：设备端的修改一律不采纳到主机端，只记日志（不落盘、不让出、不弹通知）。
+        // 恢复时 #PAUSE 0 的 ACK 还没回来（或设备还没补发新帧）的窗口里，设备仍上报 paused=1，
+        // 这段也算暂停，避免把恢复窗口内到达的按键/状态采纳进来（21.6 #1）。
+        bool deviceStillPaused = _isPaused || state.Paused == true;
+        if (deviceStillPaused && (baseChanged || displayChanged || schedEnded))
+        {
+            var ignored = new List<string>(3);
+            if (baseChanged)
+            {
+                ignored.Add($"基础 {DescribeBase(state)}");
+            }
+
+            if (displayChanged)
+            {
+                ignored.Add(state.DisplayOn ? "OLED 点亮" : "OLED 关闭");
+            }
+
+            if (schedEnded)
+            {
+                ignored.Add("时间表接管结束");
+            }
+
+            AppendLog(LogLevel.Info, $"暂停中，设备修改已忽略（{string.Join("、", ignored)}）");
+            return;
+        }
+
+        // 设备模式键长按改了 OLED：PC 同步持久化（校准强制点亮不算）
+        if (displayChanged)
         {
             _settings.OledDisplayEnabled = state.DisplayOn;
             SettingsStore.Save(_settings);
             AppendLog(LogLevel.Info, $"设备端：OLED 已{(state.DisplayOn ? "点亮" : "关闭")}（已同步电脑设置）");
+            ShowNotice(
+                $"OLED 已{(state.DisplayOn ? "点亮" : "关闭")}（已同步电脑设置）",
+                ToastTone.Info,
+                "device-oled",
+                deviceOrigin: true,
+                writeLog: false,
+                source: "设备端");
             UpdateOledUi();
         }
 
         // 时间表接管被结束：电脑自己发的退出命令有在途窗口，不算设备端让出
-        if (last.SchedOn && !state.SchedOn)
+        if (schedEnded)
         {
             if (IsScheduleExitInFlight)
             {
@@ -1528,9 +1663,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        // 设备按键引起的变化只在这处写一条日志，浮窗本身不再重复写
+        // 设备按键引起的变化只在这处写一条日志，浮窗本身不再重复写。
+        // 卡片顶部已有“设备端”来源标签，正文不再写“设备端已切换到…”（v3.3.2 通知去重）。
         AppendLog(LogLevel.Info, $"设备按键：基础切换到{DescribeBase(state)}");
-        ShowNotice($"设备端已切换到{DescribeBase(state)}", ToastTone.Info, "device-base", deviceOrigin: true, writeLog: false, source: "设备端");
+        ShowNotice($"已切换到{DescribeBase(state)}", ToastTone.Info, "device-base", deviceOrigin: true, writeLog: false, source: "设备端");
     }
 
     /// <summary>
@@ -1547,7 +1683,16 @@ public partial class MainWindow : Window
         _lastDeviceRequestSeq = request.Sequence;
         string action = request.Action.ToLowerInvariant();
 
-        // 风速长按的 smart_off 必须先处理：设备已本地 0/100 并退出直控，即使 PC 正在暂停/校准，
+        // 暂停推送期间设备端的任何请求都不处理（21.6 #1）：不更新 _computerBase、不持久化 Smart.Enabled、
+        // 不弹通知；恢复时走连接对账按电脑状态覆盖。只记一条日志，序号照常去重。
+        // state.Paused==true 覆盖恢复时 #PAUSE 0 的 ACK 还没回来的窗口（设备仍停在暂停态）。
+        if (_isPaused || state.Paused == true)
+        {
+            AppendLog(LogLevel.Info, $"暂停中，设备修改已忽略（{request.Action}#{request.Sequence}）");
+            return;
+        }
+
+        // 风速长按的 smart_off 必须先处理：设备已本地 0/100 并退出直控，即使 PC 正在校准，
         // 也要把全局开关持久化为关；否则恢复后补发的 #SMART 1 会把用户刚设的手动基础重新交给智能
         if (action == "smart_off")
         {
@@ -1555,7 +1700,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        // mode/manual 是设备已执行的基础变化通知：暂停时也要采纳为电脑端基础，
+        // mode/manual 是设备已执行的基础变化通知：采纳为电脑端基础，
         // 否则重连对账会拿旧记录把用户刚设的手动 0/100 拉回旧槽位/挡位。只记状态，不下发命令。
         if (action is "mode" or "manual")
         {
@@ -1574,7 +1719,8 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 设备端已执行的基础变化（模式键短按、手动预览提交、智能本来关时的风速长按）。
-    /// 采纳为电脑端基础并持久化，重连对账按它恢复；不下发命令、不改输出，暂停/校准也照样记录。
+    /// 采纳为电脑端基础并持久化，重连对账按它恢复；不下发命令、不改输出。
+    /// 暂停推送期间不会走到这里（HandleDeviceRequestAsync 在入口就忽略），校准/未连接仍照样记录。
     /// </summary>
     private void AcceptDeviceBaseRequest(string action, CoolerDeviceState state)
     {
@@ -1594,13 +1740,14 @@ public partial class MainWindow : Window
             LogLevel.Info,
             action == "mode"
                 ? "设备端：模式键请求（基础已由设备切换，记为电脑端基础）"
-                : "设备端：手动基础请求（预览已提交/风速长按，记为电脑端基础）");
+                : "设备端：MANUAL 基础请求（预览已提交/风速长按，记为电脑端基础）");
     }
 
     /// <summary>
     /// 设备风速长按：设备已把输出设为 0/100 并退出直控。PC 只把全局智能开关持久化为关，
     /// 不再记“电脑端基础”（否则重连对账会把用户刚设的手动基础拉回旧槽位/挡位）。
-    /// 暂停/校准/未连接时只保存设置、不下发命令、不改输出；正常连接时补一条 #SMART 0 让设备确认直控已结束。
+    /// 暂停推送期间不会走到这里（请求在入口被忽略，21.6 #1 已取消“暂停中 smart_off 也落盘”）；
+    /// 校准时只保存设置、不下发命令；正常连接时补一条 #SMART 0 让设备确认直控已结束。
     /// </summary>
     private async Task HandleDeviceSmartOffRequestAsync()
     {
@@ -1633,7 +1780,7 @@ public partial class MainWindow : Window
                 ? (ok
                     ? "设备端：风速长按，全局智能已关闭（#SMART 0 已确认）"
                     : "设备端：风速长按，全局智能已关闭；#SMART 0 下发失败，设备已自行退出直控")
-                : "设备端：风速长按，全局智能已关闭（暂停/校准/未连接：只保存设置，不下发命令）");
+                : "设备端：风速长按，全局智能已关闭（校准/未连接：只保存设置，不下发命令）");
         ShowNotice(
             "设备端：风速长按，智能已关闭",
             ToastTone.Info,
@@ -1653,7 +1800,10 @@ public partial class MainWindow : Window
                 !_isEnhanced ||
                 _serialClient.State != ConnectionState.Connected)
             {
-                AppendLog(LogLevel.Warning, $"设备请求 {request.Action}#{request.Sequence} 已忽略（暂停/校准/未连接）");
+                // 暂停已在 HandleDeviceRequestAsync 入口拦下；这里是校准/未连接等其余兜底
+                AppendLog(LogLevel.Warning, _isPaused
+                    ? $"暂停中，设备修改已忽略（{request.Action}#{request.Sequence}）"
+                    : $"设备请求 {request.Action}#{request.Sequence} 已忽略（校准/未连接）");
                 return;
             }
 
@@ -1670,7 +1820,8 @@ public partial class MainWindow : Window
                     break;
 
                 case "smart_off":
-                    // 正常连接时由 HandleDeviceRequestAsync 提前处理（暂停/校准也要持久化），这里只兜底
+                    // 正常连接时由 HandleDeviceRequestAsync 提前处理；暂停推送时那里已在入口忽略（21.6 #1），
+                    // 这里只兜底校准等未拦截的情况
                     await HandleDeviceSmartOffRequestAsync();
                     break;
 
@@ -1692,7 +1843,7 @@ public partial class MainWindow : Window
 
                 case "mode":
                 case "manual":
-                    // 已由 HandleDeviceRequestAsync 提前按基础变化通知处理（暂停时也采纳），这里不再重复
+                    // 已由 HandleDeviceRequestAsync 提前按基础变化通知处理；暂停推送时那里已在入口忽略，这里不再重复
                     break;
 
                 default:
@@ -1827,18 +1978,54 @@ public partial class MainWindow : Window
     /// <summary>
     /// E7 连接对账：设备每次重连都会回到基础（智能、时间表接管、校准都被它清掉），
     /// 电脑按自己的开关和时间表重新下发。接管期间绝不为全局智能发 #SMART 1 或 #MODE。
+    /// v3.3.2：暂停推送期间对账只同步 #PAUSE 1，不恢复基础/智能/时间表；恢复时先 #PAUSE 0 再按电脑状态覆盖。
     /// </summary>
-    private async Task ReconcileAfterReconnectAsync(CoolerDeviceState firstState)
+    private async Task ReconcileAfterReconnectAsync(CoolerDeviceState firstState, bool pauseAlreadyCleared = false)
     {
         // 重连后设备会清掉接管/智能/校准；#SSTATE 缓存和失败退避都清掉，补一次设备时钟状态
         _lastScheduleDisplaySignature = null;
         _scheduleDisplayRetryAfter = DateTime.MinValue;
 
+        // 暂停推送期间连上（或暂停中设备主动重连）：保持设备暂停，不恢复基础/智能/时间表。
+        // 恢复时由 TogglePause 发 #PAUSE 0 后走同一条对账路径（21.5 #2、21.6 #1）。
+        if (_isPaused)
+        {
+            bool pauseSynced = await _serialClient.SendPauseAsync(true);
+            AppendLog(
+                pauseSynced ? LogLevel.Info : LogLevel.Warning,
+                pauseSynced
+                    ? "连接对账：暂停推送中，已同步设备暂停（不恢复基础/智能/时间表）"
+                    : "连接对账：暂停推送中；设备不支持暂停命令或下发失败，仍然不恢复基础/智能/时间表");
+            return;
+        }
+
+        // 设备还停在暂停态（电脑已恢复推送，但设备帧还没刷新，或上一次 #PAUSE 0 失败）：
+        // 先真正清掉暂停再往下对账；清不掉就停在这里，不能发会被固件 #ERR paused 拒收的控制命令。
+        if (!pauseAlreadyCleared && firstState.Paused == true)
+        {
+            bool resumed = await _serialClient.SendPauseAsync(false);
+            if (!resumed && _serialClient.SupportsPause)
+            {
+                AppendLog(
+                    LogLevel.Warning,
+                    "连接对账：设备仍处于暂停态，#PAUSE 0 下发失败；跳过基础/智能/时间表对账，下次重连再试");
+                return;
+            }
+
+            AppendLog(
+                LogLevel.Info,
+                resumed
+                    ? "连接对账：设备仍处于暂停态，已发送 #PAUSE 0 恢复"
+                    : "连接对账：设备仍处于暂停态，但当前固件不支持暂停命令，按未暂停继续");
+        }
+
         // 设备把挡位序号存在自己的 NVS 里，电脑改过挡位表或重启后可能对不上：先按上报的 man 和 gear 核对
         QueueGearCheckFromDevice(firstState);
 
-        // 频率按 config.json 对账：旧设备 NVS 里可能是 15 kHz，PC 默认 25 kHz 时在这一步写回
+        // 频率按 config.json 对账：旧设备 NVS 里可能是 15 kHz，PC 默认 25 kHz 时在这一步写回；
+        // 关闭占空比/周期/预设风速这三个离线可编辑项也在这一步按保存值下发（v3.3.2）
         await ReconcileFrequencyAsync(firstState);
+        await ReconcileAdvancedControlsAsync(firstState);
         // 首帧已读到设备 oled；先把 PC 持久化状态应用下去，避免出现“PC 显示关、设备开”
         if (firstState.DisplayOn != _settings.OledDisplayEnabled)
         {
@@ -1907,6 +2094,7 @@ public partial class MainWindow : Window
 
         if (_deviceSmartResendBusy ||
             _isPaused ||
+            state.Paused == true ||
             !_isEnhanced ||
             _serialClient.State != ConnectionState.Connected ||
             _noiseCalibrationRunning ||
@@ -2147,24 +2335,78 @@ public partial class MainWindow : Window
 
     private void UpdateControlAvailability()
     {
-        bool enhanced = _isEnhanced && _serialClient.State == ConnectionState.Connected;
-        // 校准或测底噪期间模式行全部置灰，不可操作
-        ModeButtonsPanel.IsEnabled = enhanced && !_noiseCalibrationRunning;
-        // 基准风速条只在基础是 MANUAL 时能拖（挡位和槽位一样只读）；接管中和校准中变灰
-        BaseDutySlider.IsEnabled = enhanced &&
-                                   _deviceState is { IsManual: true, GearNumber: 0 } &&
-                                   !IsScheduleTakeoverActive &&
-                                   !_noiseCalibrationRunning;
-        OffDutySlider.IsEnabled = enhanced;
-        PeriodTextBox.IsEnabled = enhanced;
-        FrequencyTextBox.IsEnabled = enhanced;
+        bool connected = _isEnhanced && _serialClient.State == ConnectionState.Connected;
+        // v3.3.2：可编辑与可下发拆开——断开连接时高级调控仍可编辑并保存，重连后按保存值对账下发。
+        // 校准或测底噪期间输出归校准，全部不可编辑。
+        bool canEdit = !_noiseCalibrationRunning;
+        bool canSend = canEdit && connected;
+        // 暂停推送时设备控制层面等同离线：基础/智能/时间表都不能下发（#MODE/#BASE/#SMART/#SCHED 会被拒）
+        bool canSendBase = canSend && !_isPaused;
+
+        ModeButtonsPanel.IsEnabled = canSendBase;
+        // 基准风速条：在线时只在基础是 MANUAL 且不是挡位时能拖；离线时允许编辑预设值
+        BaseDutySlider.IsEnabled = canEdit &&
+                                   (!connected || _deviceState is { IsManual: true, GearNumber: 0 }) &&
+                                   !IsScheduleTakeoverActive;
+        OffDutySlider.IsEnabled = canEdit;
+        PeriodTextBox.IsEnabled = canEdit;
+        FrequencyTextBox.IsEnabled = canEdit;
         EditCurveButton.IsEnabled = true;
-        BaseApplyEnabled = enhanced &&
+        BaseApplyEnabled = canSendBase &&
                            !IsScheduleTakeoverActive &&
-                           !_noiseCalibrationRunning &&
                            _deviceState is not null;
         UpdateOledUi();
         UpdateSpeedBars();
+    }
+
+    /// <summary>
+    /// 启动/断开时把保存的高级调控值显示到控件上（v3.3.2）：预设风速、关闭占空比、周期、频率。
+    /// 没有保存值（旧 config.json 缺键）时保持原样，由设备状态或默认值决定。
+    /// </summary>
+    private void ApplySavedAdvancedControlValues()
+    {
+        if (OffDutySlider is null || PeriodTextBox is null || FrequencyTextBox is null)
+        {
+            return;
+        }
+
+        bool previous = _syncingFromState;
+        _syncingFromState = true;
+        try
+        {
+            if (_settings.ManualPresetDutyPercent is int preset)
+            {
+                BaseDutySlider.Value = preset;
+                if (PresetDutyText is not null)
+                {
+                    PresetDutyText.Text = $"预设 {preset}%";
+                }
+
+                if (PresetRpmText is not null)
+                {
+                    PresetRpmText.Text = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{FanSpec.EstimateRpm(preset):N0} RPM");
+                }
+            }
+
+            if (_settings.OffDutyPercent is int offDuty)
+            {
+                OffDutySlider.Value = offDuty;
+                OffDutyValueText.Text = $"{offDuty}%";
+            }
+
+            if (_settings.SmartPeriodSeconds is int period)
+            {
+                PeriodTextBox.Text = period.ToString(CultureInfo.InvariantCulture);
+            }
+
+            FrequencyTextBox.Text = FormatFrequencyKilohertz(_settings.PwmFrequencyKilohertz * 1000);
+        }
+        finally
+        {
+            _syncingFromState = previous;
+        }
     }
 
     /// <summary>
@@ -2225,10 +2467,13 @@ public partial class MainWindow : Window
 
         CoolerDeviceState? state = _deviceState;
         bool connected = _isEnhanced && _serialClient.State == ConnectionState.Connected && state is not null;
-        int presetDuty = ResolveBaseDutyForDisplay();
+        // 未连接时预设条显示保存值（v3.3.2 离线编辑），没有保存值时保持“--”
+        int presetDuty = connected ? ResolveBaseDutyForDisplay() : (_settings.ManualPresetDutyPercent ?? 0);
+        bool hasPresetDuty = connected || _settings.ManualPresetDutyPercent.HasValue;
 
         // 拖动或防抖期间让用户自己的数值占优，别被还没回显的旧设备状态顶回去
         bool localPresetEdit = _baseDutyDragging ||
+                               _manualPresetSyncPending ||
                                DateTime.Now < _dutyLocalEditUntil ||
                                _dutyDebounceTimer.IsEnabled;
         if (!localPresetEdit)
@@ -2236,12 +2481,12 @@ public partial class MainWindow : Window
             SetBaseDutySliderValue(presetDuty);
             if (PresetDutyText is not null)
             {
-                PresetDutyText.Text = connected ? $"预设 {presetDuty}%" : "预设 --";
+                PresetDutyText.Text = hasPresetDuty ? $"预设 {presetDuty}%" : "预设 --";
             }
 
             if (PresetRpmText is not null)
             {
-                PresetRpmText.Text = connected
+                PresetRpmText.Text = hasPresetDuty
                     ? string.Create(CultureInfo.InvariantCulture, $"{FanSpec.EstimateRpm(presetDuty):N0} RPM")
                     : "-- RPM";
             }
@@ -2448,8 +2693,8 @@ public partial class MainWindow : Window
                 Content = CreateSegmentText(slot.Name),
                 Tag = ModeTagSlot + position,
                 ToolTip = profile is null || string.Equals(profile.Name, slot.Name, StringComparison.Ordinal)
-                    ? $"槽位 {position}/{slotTotal} · {slot.Name} · 按曲线出风"
-                    : $"槽位 {position}/{slotTotal} · {slot.Name}（{profile.Name}）· 按曲线出风"
+                    ? $"SLOT {position}/{slotTotal} · {slot.Name} · 按曲线出风"
+                    : $"SLOT {position}/{slotTotal} · {slot.Name}（{profile.Name}）· 按曲线出风"
             });
         }
 
@@ -2469,7 +2714,7 @@ public partial class MainWindow : Window
                 GroupName = "CoolerMode",
                 Content = CreateSegmentText(gear.Name),
                 Tag = ModeTagGear + gear.No.ToString(CultureInfo.InvariantCulture),
-                ToolTip = $"挡位 {gear.No} · {gear.Name} · 固定风速 {gear.DutyPercent}%（{gear.Rpm:N0} RPM）"
+                ToolTip = $"GEAR {gear.No} · {gear.Name} · 固定风速 {gear.DutyPercent}%（{gear.Rpm:N0} RPM）"
             });
         }
 
@@ -2487,7 +2732,7 @@ public partial class MainWindow : Window
             GroupName = "CoolerMode",
             Content = CreateSegmentText("MANUAL"),
             Tag = ModeTagManual,
-            ToolTip = "手动：自己调出来的风速"
+            ToolTip = "MANUAL：自己调出来的风速"
         });
 
         ModeButtonsPanel.Children.Add(manualGroup);
@@ -2855,9 +3100,17 @@ public partial class MainWindow : Window
     /// <summary>
     /// 所有会改基础、接管或校准的指令都从这里发出：记下在途条数、时间和命令本身，
     /// 用来把设备对这些指令的回显和设备端按键区分开（E6）。
+    /// v3.3.2：暂停推送期间固件拒收 #MODE/#BASE/#SMART/#SCHED/#CAL，这里直接拦下，
+    /// 避免把必然失败的命令发出去（恢复时由 TogglePause 的对账路径重新下发）。
     /// </summary>
     private async Task<bool> SendControlCommandAsync(string command, CancellationToken ct = default)
     {
+        if (_isPaused)
+        {
+            AppendLog(LogLevel.Info, $"暂停推送中，控制命令已忽略（{command}）");
+            return false;
+        }
+
         _controlCommandsInFlight++;
         _lastControlCommandAt = DateTime.Now;
         _lastControlCommand = command;
@@ -2895,8 +3148,8 @@ public partial class MainWindow : Window
         AppendLog(
             ok ? LogLevel.Info : LogLevel.Warning,
             ok
-                ? $"{source}：基础切换到槽位 {slotNumber}/{_library.Slots.Count}（{name}），智能开关不变"
-                : $"{source}：切换到槽位 {slotNumber}（{name}）失败");
+                ? $"{source}：基础切换到 SLOT {slotNumber}/{_library.Slots.Count}（{name}），智能开关不变"
+                : $"{source}：切换到 SLOT {slotNumber}（{name}）失败");
         return ok;
     }
 
@@ -2925,7 +3178,7 @@ public partial class MainWindow : Window
             SetComputerBase(record);
         }
 
-        AppendLog(ok ? LogLevel.Info : LogLevel.Warning, ok ? $"{source}：基础切换到手动，智能开关不变" : $"{source}：切换到手动失败");
+        AppendLog(ok ? LogLevel.Info : LogLevel.Warning, ok ? $"{source}：基础切换到 MANUAL，智能开关不变" : $"{source}：切换到 MANUAL 失败");
         return ok;
     }
 
@@ -2946,8 +3199,8 @@ public partial class MainWindow : Window
         AppendLog(
             ok ? LogLevel.Info : LogLevel.Warning,
             ok
-                ? $"{source}：基础切换到挡位 {gear.No}（{gear.Name} · {gear.DutyPercent}% · {gear.Rpm:N0} RPM），智能开关不变"
-                : $"{source}：应用挡位 {gear.No}（{gear.Name}）失败");
+                ? $"{source}：基础切换到 GEAR {gear.No}（{gear.Name} · {gear.DutyPercent}% · {gear.Rpm:N0} RPM），智能开关不变"
+                : $"{source}：应用 GEAR {gear.No}（{gear.Name}）失败");
         return ok;
     }
 
@@ -2971,10 +3224,32 @@ public partial class MainWindow : Window
             // 用户自己改了基准，让智能调节在下一拍按新基准重新计算
             _lastSmartSentDuty = null;
             SetComputerBase(ComputerBase.ForManual(duty));
-            AppendLog(LogLevel.Info, smartOn ? $"{source}：手动基准改为 {duty}%（智能调节继续）" : $"{source}：手动风速改为 {duty}%");
+            AppendLog(LogLevel.Info, smartOn ? $"{source}：MANUAL 基准改为 {duty}%（智能调节继续）" : $"{source}：MANUAL 风速改为 {duty}%");
         }
 
         return ok;
+    }
+
+    /// <summary>
+    /// 记下预设风速（v3.3.2）：在线改基准由 <see cref="SetComputerBase"/> 顺带写入；
+    /// 断开连接时拖预设条走这里直接写 config.json，并标记 pending——重连时由
+    /// ReconcileAdvancedControlsAsync 按它和设备对账，期间设备状态不覆盖滑杆。
+    /// </summary>
+    private void SaveManualPresetDuty(int duty, bool pending)
+    {
+        duty = Math.Clamp(duty, 0, 100);
+        if (pending)
+        {
+            _manualPresetSyncPending = true;
+        }
+
+        if (_settings.ManualPresetDutyPercent == duty)
+        {
+            return;
+        }
+
+        _settings.ManualPresetDutyPercent = duty;
+        SettingsStore.Save(_settings);
     }
 
     /// <summary>发 #SMART 1，并让引擎从设备当前输出限速续算（设备会把直控值设为当前输出，保持到第一条 #DUTY）。</summary>
@@ -3554,7 +3829,7 @@ public partial class MainWindow : Window
             }
 
             command = $"#SCHED s{number.ToString(CultureInfo.InvariantCulture)} {flag}";
-            description = $"槽位 {number}（{_library.Slots[number - 1].Name}）";
+            description = $"SLOT {number}（{_library.Slots[number - 1].Name}）";
             return true;
         }
 
@@ -3565,7 +3840,7 @@ public partial class MainWindow : Window
 
         string duty = gear.DutyPercent.ToString(CultureInfo.InvariantCulture);
         command = $"#SCHED d{duty} {flag}";
-        description = $"挡位 {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM）";
+        description = $"GEAR {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM）";
         return true;
     }
 
@@ -3739,6 +4014,7 @@ public partial class MainWindow : Window
     /// 日志照写；主界面开着就弹浮窗，最小化或收在托盘时不补播，只把设备端操作记成未读并让图标闪动（E20）。
     /// mergeKey 仅表达通知语义；v3.2.0 起浮窗不再合并，相同 key 或相同文案也各显示一条。
     /// source 是卡片顶部显示的来源文字（时间表、智能调节、设备端、系统等），具体值由各调用点按语义传入。
+    /// v3.3.2：卡片已有来源标签时，正文去掉重复的“设备端：/电脑端：”前缀（cardText）；日志保留原文。
     /// </summary>
     private void ShowNotice(string text, ToastTone tone, string? mergeKey = null, bool deviceOrigin = false, bool writeLog = true, string source = "系统")
     {
@@ -3753,11 +4029,12 @@ public partial class MainWindow : Window
             AppendLog(level, text);
         }
 
+        string cardText = NotificationCenter.StripSourcePrefix(text, source);
         bool open = IsMainWindowOpen;
-        _notifications.Notify(text, tone, markUnread: deviceOrigin && !open, source: source);
+        _notifications.Notify(cardText, tone, markUnread: deviceOrigin && !open, source: source);
         if (open)
         {
-            ToastLayer.ShowToast(text, tone, mergeKey, source);
+            ToastLayer.ShowToast(cardText, tone, mergeKey, source);
         }
         else if (deviceOrigin)
         {
@@ -3926,18 +4203,18 @@ public partial class MainWindow : Window
             string name = state.SlotNumber >= 1 && state.SlotNumber <= state.Slots.Count
                 ? $" {state.Slots[state.SlotNumber - 1].Name}"
                 : string.Empty;
-            return $"槽位 {state.SlotNumber}/{state.SlotCount}{name}";
+            return $"SLOT {state.SlotNumber}/{state.SlotCount}{name}";
         }
 
         if (state.GearNumber > 0)
         {
             GearProfile? gear = _library.Gears.FirstOrDefault(g => g.No == state.GearNumber);
             return gear is null
-                ? $"挡位 {state.GearNumber}（{state.ManualDuty}%）"
-                : $"挡位 {state.GearNumber} {gear.Name}（{state.ManualDuty}%）";
+                ? $"GEAR {state.GearNumber}（{state.ManualDuty}%）"
+                : $"GEAR {state.GearNumber} {gear.Name}（{state.ManualDuty}%）";
         }
 
-        return $"手动 {state.ManualDuty}%";
+        return $"MANUAL {state.ManualDuty}%";
     }
 
     /// <summary>
@@ -4026,8 +4303,8 @@ public partial class MainWindow : Window
             }
             else
             {
-                CurveProfileNameText.Text = "无自动槽位";
-                CurveSummaryText.Text = "点击“编辑…”添加槽位与曲线";
+                CurveProfileNameText.Text = "无自动 SLOT";
+                CurveSummaryText.Text = "点击“编辑…”添加 SLOT 与曲线";
             }
 
             return;
@@ -4068,15 +4345,15 @@ public partial class MainWindow : Window
             CurveProfile? profile = _library.GetProfile(slot.ProfileId);
             CurveProfileNameText.Text = profile?.Name ?? slot.Name;
             CurveSummaryText.Text = profile is null || string.Equals(profile.Name, slot.Name, StringComparison.Ordinal)
-                ? $"槽位 {number} · {slot.Name} · 时间表目标"
-                : $"槽位 {number} · {slot.Name}（{profile.Name}）· 时间表目标";
+                ? $"SLOT {number} · {slot.Name} · 时间表目标"
+                : $"SLOT {number} · {slot.Name}（{profile.Name}）· 时间表目标";
             return;
         }
 
         if (kind == ScheduleTargetKind.Gear &&
             _library.Gears.FirstOrDefault(g => g.No == number) is { } gear)
         {
-            CurveProfileNameText.Text = $"挡位 {gear.No} · {gear.Name}";
+            CurveProfileNameText.Text = $"GEAR {gear.No} · {gear.Name}";
             CurveSummaryText.Text = string.Create(
                 CultureInfo.InvariantCulture,
                 $"{gear.DutyPercent}% · {gear.Rpm:N0} RPM · 时间表目标");
@@ -4100,7 +4377,7 @@ public partial class MainWindow : Window
         _curveUiLoading = false;
         UpdateCurveSyncHint();
         UpdateCurveTempStatus();
-        UpdateCurveStatus($"本地曲线库 v{_library.Version}（占空比编辑）· {_library.Profiles.Count} 条曲线 / {CurveSlots.Count} 个槽位");
+        UpdateCurveStatus($"本地曲线库 v{_library.Version}（占空比编辑）· {_library.Profiles.Count} 条曲线 / {CurveSlots.Count} 个 SLOT");
     }
 
     private void RebuildCurveSlots()
@@ -4227,7 +4504,7 @@ public partial class MainWindow : Window
                 _library.ResetLearning(SmartBaseKey.ForSlot(position + 1));
             }
 
-            CommitSlots("槽位曲线已更新");
+            CommitSlots("SLOT 曲线已更新");
         }
     }
 
@@ -4240,11 +4517,11 @@ public partial class MainWindow : Window
 
         if (!ValidateCurveSlotNames())
         {
-            UpdateCurveStatus("槽位名称不合法，尚未保存（ASCII、最多 8 字符、不可重复、不可为 MANUAL）");
+            UpdateCurveStatus("SLOT 名称不合法，尚未保存（ASCII、最多 8 字符、不可重复、不可为 MANUAL）");
             return;
         }
 
-        CommitSlots("槽位名称已更新");
+        CommitSlots("SLOT 名称已更新");
     }
 
     private bool ValidateCurveSlotNames()
@@ -4263,7 +4540,7 @@ public partial class MainWindow : Window
 
             if (!used.Add(name))
             {
-                row.SetNameValidation(false, "槽位名称不能重复");
+                row.SetNameValidation(false, "SLOT 名称不能重复");
                 allValid = false;
                 continue;
             }
@@ -4278,14 +4555,14 @@ public partial class MainWindow : Window
     {
         if (CurveSlots.Count >= NameRules.MaxSlots)
         {
-            UpdateCurveStatus($"最多 {NameRules.MaxSlots} 个自动槽位");
+            UpdateCurveStatus($"最多 {NameRules.MaxSlots} 个自动 SLOT");
             return;
         }
 
         CurveProfile? profile = _selectedSlotRow?.Profile ?? _selectedCurve ?? _library.Profiles.FirstOrDefault();
         if (profile is null)
         {
-            UpdateCurveStatus("曲线库为空，无法添加槽位");
+            UpdateCurveStatus("曲线库为空，无法添加 SLOT");
             return;
         }
 
@@ -4300,7 +4577,7 @@ public partial class MainWindow : Window
         row.SetNameValidation(true, null);
         CurveSlots.Add(row);
         CurveSlotListBox.SelectedItem = row;
-        CommitSlots("已添加槽位");
+        CommitSlots("已添加 SLOT");
     }
 
     /// <summary>
@@ -4322,19 +4599,19 @@ public partial class MainWindow : Window
 
         if (_noiseCalibrationRunning)
         {
-            UpdateCurveStatus("噪音校准进行中，暂不能应用槽位");
+            UpdateCurveStatus("噪音校准进行中，暂不能应用 SLOT");
             return;
         }
 
         if (!_isEnhanced || _serialClient.State != ConnectionState.Connected || _deviceState is null)
         {
-            UpdateCurveStatus($"设备未连接，无法应用槽位 {row.SlotName}");
+            UpdateCurveStatus($"设备未连接，无法应用 SLOT {row.SlotName}");
             return;
         }
 
         if (await SwitchToSlotAsync(slotNumber, "软件操作"))
         {
-            UpdateCurveStatus($"已应用槽位 {slotNumber}（{row.SlotName}）→ #MODE {slotNumber}，智能开关保持");
+            UpdateCurveStatus($"已应用 SLOT {slotNumber}（{row.SlotName}）→ #MODE {slotNumber}，智能开关保持");
             UpdateCurveTempStatus();
             return;
         }
@@ -4342,7 +4619,42 @@ public partial class MainWindow : Window
         // 接管中被锁定时统一的切换入口已经弹过提示，这里只把页面状态写清楚
         UpdateCurveStatus(IsScheduleTakeoverActive
             ? "当前被时间表接管，点 SCHED 结束接管后再切换"
-            : $"应用槽位 {slotNumber}（{row.SlotName}）失败");
+            : $"应用 SLOT {slotNumber}（{row.SlotName}）失败");
+    }
+
+    /// <summary>
+    /// 槽位是否正在使用（v3.3.2）：当前设备基础是它、电脑端记录的基础是它，
+    /// 或任一时间表条目的目标是它（停用的条目也算——“以后要切回来”的目标同样不能被删）。
+    /// </summary>
+    private bool IsSlotInUse(int slotNumber)
+    {
+        if (slotNumber < 1)
+        {
+            return false;
+        }
+
+        if (_deviceState is { IsManual: false, SlotNumber: >= 1 } current && current.SlotNumber == slotNumber)
+        {
+            return true;
+        }
+
+        if (_computerBase is { } recorded && !recorded.Manual && recorded.SlotNumber == slotNumber)
+        {
+            return true;
+        }
+
+        foreach (ScheduleEntry entry in _library.Schedules)
+        {
+            if (!entry.TargetMissing &&
+                ScheduleTarget.TryParse(entry.Target, out ScheduleTargetKind kind, out int number) &&
+                kind == ScheduleTargetKind.Slot &&
+                number == slotNumber)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void DeleteSlotButton_Click(object sender, RoutedEventArgs e)
@@ -4354,7 +4666,22 @@ public partial class MainWindow : Window
 
         if (CurveSlots.Count <= NameRules.MinSlots)
         {
-            UpdateCurveStatus($"至少保留 {NameRules.MinSlots} 个自动槽位");
+            UpdateCurveStatus($"至少保留 {NameRules.MinSlots} 个自动 SLOT");
+            return;
+        }
+
+        // v3.3.2：正在使用的槽位拒绝删除（当前基础 + 任一时间表条目的目标，含已停用的条目）。
+        // 必须在两步确认之前判断：不能让用户先点成 × 再被拒，也不能进入删除后的重映射。
+        int slotNumber = CurveSlots.IndexOf(row) + 1;
+        if (slotNumber >= 1 && IsSlotInUse(slotNumber))
+        {
+            // 拒绝删除时顺便复位两步确认，避免其它行残留上一次点出来的 ×
+            DisarmRowDeletes();
+            ShowNotice(
+                "该槽位正在使用，请先切换到其他模式或修改时间表目标后再删除",
+                ToastTone.Warning,
+                "slot-in-use",
+                source: "曲线");
             return;
         }
 
@@ -4408,7 +4735,7 @@ public partial class MainWindow : Window
             CurveSlotListBox.SelectedItem = _selectedSlotRow;
         }
 
-        bool committed = CommitSlots("槽位已删除");
+        bool committed = CommitSlots("SLOT 已删除");
         if (!committed || !_isEnhanced || _serialClient.State != ConnectionState.Connected)
         {
             _pendingModeAfterSlotsSync = null;
@@ -4447,7 +4774,7 @@ public partial class MainWindow : Window
         }
 
         RebuildScheduleTargets();
-        _ = ExitTakeoverIfTargetDeletedAsync("挡位");
+        _ = ExitTakeoverIfTargetDeletedAsync("GEAR");
         UpdateScheduleUi();
         UpdateSmartUi();
     }
@@ -4496,7 +4823,7 @@ public partial class MainWindow : Window
         }
 
         RebuildScheduleTargets();
-        _ = ExitTakeoverIfTargetDeletedAsync("槽位");
+        _ = ExitTakeoverIfTargetDeletedAsync("SLOT");
         UpdateScheduleUi();
         UpdateSmartUi();
     }
@@ -4694,8 +5021,16 @@ public partial class MainWindow : Window
             CurveSlots.Move(current, insertIndex);
             RenumberCurveSlots();
             AnimateRowReorder(CurveSlotListBox, tops, _dragSlotRow);
+            // 行移动后容器会被复用：先把上一轮的容器透明度复位，再指向新容器（v3.3.2 修整列变暗）
+            if (_slotDragRowElement is not null)
+            {
+                _slotDragRowElement.Opacity = 1.0;
+                _slotDragRowElement = null;
+            }
+
             if (CurveSlotListBox.ItemContainerGenerator.ContainerFromItem(_dragSlotRow) is ListBoxItem item)
             {
+                _slotDragRowElement = item;
                 item.Opacity = 0.35;
             }
         }
@@ -4789,6 +5124,9 @@ public partial class MainWindow : Window
             _slotDragRowElement = null;
         }
 
+        // 容器复用后可能仍有旧容器留着 0.35（行移动时被复用给别的槽位）：统一复位所有已实现的容器
+        ResetSlotRowOpacities();
+
         if (commit && wasActive && row is not null)
         {
             // 槽位按位置归属：位置上的曲线变了，这个位置的旧学习从 0 开始
@@ -4796,7 +5134,7 @@ public partial class MainWindow : Window
                 _slotDragOriginalOrder?.Select(r => (string?)r.Profile?.Id).ToList());
             PreserveActiveSlotAfterReorder(_slotDragOriginalOrder);
             RemapSlotTargets(_slotDragOriginalOrder);
-            CommitSlots("槽位顺序已更新");
+            CommitSlots("SLOT 顺序已更新");
             _libraryPersistDeferred = false;
             _librarySaveTimer.Stop();
         }
@@ -4810,6 +5148,21 @@ public partial class MainWindow : Window
 
         _slotDragOriginalOrder = null;
         CurveSlotListBox.ReleaseMouseCapture();
+    }
+
+    /// <summary>
+    /// 把槽位列表里所有已实现容器的透明度复位（v3.3.2）：拖动时用 0.35 表示“正在拖动的行”，
+    /// 但 ListBox 会在行移动后复用容器，旧容器可能留给别的槽位并保留 0.35，看起来像整列变暗。
+    /// </summary>
+    private void ResetSlotRowOpacities()
+    {
+        for (int i = 0; i < CurveSlots.Count; i++)
+        {
+            if (CurveSlotListBox.ItemContainerGenerator.ContainerFromIndex(i) is ListBoxItem container)
+            {
+                container.Opacity = 1.0;
+            }
+        }
     }
 
     private static FrameworkElement? FindGearDragHandle(object? source)
@@ -5018,8 +5371,8 @@ public partial class MainWindow : Window
             UpdateModeButtonsFromState();
             UpdateCurveRow();
             QueueGearReorderResync(oldOrder);
-            AppendLog(LogLevel.Info, "软件操作：挡位顺序已更新");
-            SaveGearChanges("挡位顺序已更新");
+            AppendLog(LogLevel.Info, "软件操作：GEAR 顺序已更新");
+            SaveGearChanges("GEAR 顺序已更新");
             // 提交时 SaveGearChanges 已经完整落盘，清掉拖动期间积压的轻量保存
             _libraryPersistDeferred = false;
             _librarySaveTimer.Stop();
@@ -5385,7 +5738,7 @@ public partial class MainWindow : Window
     {
         if (!ValidateCurveSlotNames())
         {
-            UpdateCurveStatus("槽位名称不合法，尚未保存");
+            UpdateCurveStatus("SLOT 名称不合法，尚未保存");
             return false;
         }
 
@@ -5679,7 +6032,7 @@ public partial class MainWindow : Window
             _curveDeleteArmed = true;
             _curveDeleteTarget = _selectedCurve;
             DeleteCurveButton.Content = "确认删除";
-            UpdateCurveStatus("再次点击“确认删除”将移除该曲线，并使用它的槽位改分配其他曲线");
+            UpdateCurveStatus("再次点击“确认删除”将移除该曲线，并使用它的 SLOT 改分配其他曲线");
             _curveDeleteTimer.Stop();
             _curveDeleteTimer.Start();
             return;
@@ -5716,7 +6069,7 @@ public partial class MainWindow : Window
         _library.Profiles.Remove(target);
         CurveSelectCombo.SelectedItem = fallback;
         LoadCurveEditor(fallback);
-        CommitSlots("已删除曲线并重新分配槽位");
+        CommitSlots("已删除曲线并重新分配 SLOT");
     }
 
     private void DisarmCurveDelete()
@@ -5754,14 +6107,16 @@ public partial class MainWindow : Window
     {
         if (_library.Gears.Count >= NameRules.MaxGears)
         {
-            UpdateCurveStatus($"最多 {NameRules.MaxGears} 个挡位");
+            UpdateCurveStatus($"最多 {NameRules.MaxGears} 个 GEAR");
             return;
         }
 
         var used = new HashSet<string>(_library.Gears.Select(g => g.Name), StringComparer.OrdinalIgnoreCase);
-        string name = CurveLibrary.MakeUniqueGearName($"挡位{_library.Gears.Count + 1}", used);
+        // 默认名用 PRESET n 而不是 GEAR n：界面各处已经带“GEAR 序号”前缀，再叫 GEAR n
+        // 会显示成“GEAR 3 · GEAR 3（60%）”这种重复标签（v3.3.2 终审）。
+        string name = CurveLibrary.MakeUniqueGearName($"PRESET {_library.Gears.Count + 1}", used);
         _library.Gears.Add(new GearProfile(_library.Gears.Count + 1, name, FanCurve.DutyToRpm(50)));
-        SaveGearChanges("已添加挡位");
+        SaveGearChanges("已添加 GEAR");
     }
 
     private void GearDeleteButton_Click(object sender, RoutedEventArgs e)
@@ -5773,7 +6128,7 @@ public partial class MainWindow : Window
 
         if (_library.Gears.Count <= 1)
         {
-            UpdateCurveStatus("至少保留 1 个挡位");
+            UpdateCurveStatus("至少保留 1 个 GEAR");
             return;
         }
 
@@ -5798,7 +6153,7 @@ public partial class MainWindow : Window
         }
 
         RemapGearTargets(removedIndex);
-        SaveGearChanges("挡位已删除");
+        SaveGearChanges("GEAR 已删除");
         QueueGearResync(resync, removedIndex);
     }
 
@@ -5842,7 +6197,7 @@ public partial class MainWindow : Window
         if (!NameRules.IsValidGearName(name, out string? error))
         {
             box.Text = gear.Name;
-            UpdateCurveStatus($"挡位名称不合法：{error}");
+            UpdateCurveStatus($"GEAR 名称不合法：{error}");
             return;
         }
 
@@ -5852,7 +6207,7 @@ public partial class MainWindow : Window
                 string.Equals(other.Name, name, StringComparison.OrdinalIgnoreCase))
             {
                 box.Text = gear.Name;
-                UpdateCurveStatus("挡位名称已存在");
+                UpdateCurveStatus("GEAR 名称已存在");
                 return;
             }
         }
@@ -5860,7 +6215,7 @@ public partial class MainWindow : Window
         if (!string.Equals(gear.Name, name, StringComparison.Ordinal))
         {
             gear.Name = name;
-            SaveGearChanges("挡位已重命名");
+            SaveGearChanges("GEAR 已重命名");
         }
     }
 
@@ -5876,7 +6231,7 @@ public partial class MainWindow : Window
             duty > 100)
         {
             box.Text = gear.DutyPercent.ToString(CultureInfo.InvariantCulture);
-            UpdateCurveStatus("挡位占空比必须是 0–100 的整数");
+            UpdateCurveStatus("GEAR 占空比必须是 0–100 的整数");
             return;
         }
 
@@ -5886,7 +6241,7 @@ public partial class MainWindow : Window
             gear.Rpm = rpm;
             // v4：挡位占空比变了，按稳定 GearId 归属的学习偏移作废
             _library.ResetLearning(SmartBaseKey.ForGear(gear.Id));
-            SaveGearChanges($"挡位已更新为 {duty}% · {rpm:N0} RPM");
+            SaveGearChanges($"GEAR 已更新为 {duty}% · {rpm:N0} RPM");
             _ = SyncGearEditToDeviceAsync(gear);
         }
     }
@@ -5910,7 +6265,7 @@ public partial class MainWindow : Window
         {
             if (_scheduleOccurrence is { } current && IsGearTarget(current.Entry, gear.No))
             {
-                AppendLog(LogLevel.Info, $"软件操作：接管目标挡位 {gear.No} 改为 {gear.DutyPercent}%，重发 #SCHED");
+                AppendLog(LogLevel.Info, $"软件操作：接管目标 GEAR {gear.No} 改为 {gear.DutyPercent}%，重发 #SCHED");
                 await EnterScheduleTakeoverAsync(current, "软件操作");
             }
 
@@ -5931,8 +6286,8 @@ public partial class MainWindow : Window
             AppendLog(
                 ok ? LogLevel.Info : LogLevel.Warning,
                 ok
-                    ? $"软件操作：点亮的挡位 {no} 已改为 {dutyText}%（#BASE {no} {dutyText}）"
-                    : $"挡位 {no} 的新风速下发失败，设备仍是旧值");
+                    ? $"软件操作：点亮的 GEAR {no} 已改为 {dutyText}%（#BASE {no} {dutyText}）"
+                    : $"GEAR {no} 的新风速下发失败，设备仍是旧值");
         }
     }
 
@@ -6027,6 +6382,8 @@ public partial class MainWindow : Window
             _gearResyncInFlight ||
             IsScheduleTakeoverActive ||
             _noiseCalibrationRunning ||
+            // 暂停推送期间固件拒收 #BASE；等恢复对账后再补（v3.3.2）
+            _isPaused ||
             !_isEnhanced ||
             _serialClient.State != ConnectionState.Connected)
         {
@@ -6068,13 +6425,13 @@ public partial class MainWindow : Window
                 AppendLog(
                     LogLevel.Info,
                     pending.NewGearNo == 0
-                        ? $"软件操作：挡位已删除，设备保持 {pending.Duty}%，基础改记为手动（{command}）"
-                        : $"软件操作：挡位重新编号，设备的基础改记为挡位 {pending.NewGearNo}（{command}）");
+                        ? $"软件操作：GEAR 已删除，设备保持 {pending.Duty}%，基础改记为 MANUAL（{command}）"
+                        : $"软件操作：GEAR 重新编号，设备的基础改记为 GEAR {pending.NewGearNo}（{command}）");
             }
             else if (_pendingGearResync == pending && ++_gearResyncAttempts >= 3)
             {
                 _pendingGearResync = null;
-                AppendLog(LogLevel.Warning, $"挡位重新编号后的 {command} 连续 3 次下发失败，已放弃；重新应用一次挡位即可对上");
+                AppendLog(LogLevel.Warning, $"GEAR 重新编号后的 {command} 连续 3 次下发失败，已放弃；重新应用一次 GEAR 即可对上");
             }
         }
         finally
@@ -6108,27 +6465,27 @@ public partial class MainWindow : Window
     {
         if (_noiseCalibrationRunning)
         {
-            UpdateCurveStatus("噪音校准进行中，暂不能应用挡位");
+            UpdateCurveStatus("噪音校准进行中，暂不能应用 GEAR");
             return;
         }
 
         if (!_isEnhanced || _serialClient.State != ConnectionState.Connected || _deviceState is null)
         {
-            UpdateCurveStatus($"设备未连接，无法应用挡位 {gear.Name}");
+            UpdateCurveStatus($"设备未连接，无法应用 GEAR {gear.Name}");
             return;
         }
 
         if (await SwitchToGearAsync(gear, "软件操作"))
         {
             UpdateCurveTempStatus();
-            UpdateCurveStatus($"已应用挡位 {gear.Name}：{gear.DutyPercent}% · {gear.Rpm:N0} RPM → #BASE {gear.No} {gear.DutyPercent}");
+            UpdateCurveStatus($"已应用 GEAR {gear.Name}：{gear.DutyPercent}% · {gear.Rpm:N0} RPM → #BASE {gear.No} {gear.DutyPercent}");
             return;
         }
 
         // 接管中被锁定时统一的入口已经弹过提示，这里只把页面状态写清楚
         UpdateCurveStatus(IsScheduleTakeoverActive
             ? "当前被时间表接管，点 SCHED 结束接管后再切换"
-            : $"挡位 {gear.Name} 下发失败");
+            : $"GEAR {gear.Name} 下发失败");
     }
 
     // === 智能调节 ===
@@ -6211,8 +6568,8 @@ public partial class MainWindow : Window
             SlotAssignment slot = _library.Slots[i];
             CurveProfile? profile = _library.GetProfile(slot.ProfileId);
             string display = profile is null || string.Equals(profile.Name, slot.Name, StringComparison.Ordinal)
-                ? $"槽位 {i + 1} · {slot.Name}"
-                : $"槽位 {i + 1} · {slot.Name}（{profile.Name}）";
+                ? $"SLOT {i + 1} · {slot.Name}"
+                : $"SLOT {i + 1} · {slot.Name}（{profile.Name}）";
             SmartOverrideBases.Add(new SmartBaseOption(key, display));
         }
 
@@ -6224,10 +6581,10 @@ public partial class MainWindow : Window
                 continue;
             }
 
-            SmartOverrideBases.Add(new SmartBaseOption(key, $"挡位 {gear.No} · {gear.Name}（{gear.DutyPercent}%）"));
+            SmartOverrideBases.Add(new SmartBaseOption(key, $"GEAR {gear.No} · {gear.Name}（{gear.DutyPercent}%）"));
         }
 
-        SmartOverrideBases.Add(new SmartBaseOption(SmartBaseKey.Manual, "手动（自定义风速）"));
+        SmartOverrideBases.Add(new SmartBaseOption(SmartBaseKey.Manual, "MANUAL（自定义风速）"));
 
         string? selected = keep is not null && SmartOverrideBases.Any(o => string.Equals(o.Key, keep, StringComparison.OrdinalIgnoreCase))
             ? keep
@@ -6422,7 +6779,7 @@ public partial class MainWindow : Window
             CultureInfo.InvariantCulture,
             $"学习偏移 {_library.GetLearningOffset(key):+0.0;-0.0;0.0}% / ±{SmartControlSettings.MaxLearningOffset:0}%");
         SmartOverrideSummaryText.Text = _library.BaseOverrides.Count == 0
-            ? "未做覆盖的槽位/挡位/手动都继承全局策略；覆盖只含目标温度与策略，不改变智能开关。"
+            ? "未做覆盖的 SLOT / GEAR / MANUAL 都继承全局策略；覆盖只含目标温度与策略，不改变智能开关。"
             : $"未做覆盖的基础继承全局策略；当前有 {_library.BaseOverrides.Count} 个基础做了目标/策略覆盖。";
     }
 
@@ -6925,7 +7282,7 @@ public partial class MainWindow : Window
         RefreshSmartOverrideLabels();
         SmartDeviceText.Text = _deviceState is null
             ? (_serialClient.State == ConnectionState.Connected ? "设备状态等待中" : "设备未连接")
-            : $"设备：{DescribeControlState(_deviceState, compact: false)} · {_deviceState.Duty}% · {_deviceState.SlotCount} 个自动槽位";
+            : $"设备：{DescribeControlState(_deviceState, compact: false)} · {_deviceState.Duty}% · {_deviceState.SlotCount} 个自动 SLOT";
 
         int? noiseCeiling = _noiseProfile is { IsUsable: true } profile
             ? profile.QuietCeilingDuty
@@ -7790,15 +8147,15 @@ public partial class MainWindow : Window
             ScheduleTargets.Add(new ScheduleTargetOption(
                 ScheduleTarget.SlotKey(i + 1),
                 profile is null
-                    ? $"槽位 {i + 1} · {slot.Name}"
-                    : $"槽位 {i + 1} · {slot.Name}（{profile.Name}）"));
+                    ? $"SLOT {i + 1} · {slot.Name}"
+                    : $"SLOT {i + 1} · {slot.Name}（{profile.Name}）"));
         }
 
         foreach (GearProfile gear in _library.Gears)
         {
             ScheduleTargets.Add(new ScheduleTargetOption(
                 ScheduleTarget.GearKey(gear.No),
-                $"挡位 {gear.No} · {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM）"));
+                $"GEAR {gear.No} · {gear.Name}（{gear.DutyPercent}% · {gear.Rpm:N0} RPM）"));
         }
 
         // 目标已被删除的条目：给一个“（已删除）”占位项，下拉框不会把同序号的新槽位/挡位当成它还在用的目标（E10）
@@ -8483,6 +8840,7 @@ public partial class MainWindow : Window
 
         UpdateSchedulePlanCard(plan, master);
         UpdateSyncBadge();
+        UpdateRowActivityIndicators();
     }
 
     /// <summary>
@@ -8611,7 +8969,7 @@ public partial class MainWindow : Window
 
         if (_deviceState.IsManual)
         {
-            return (rpm, "手动");
+            return (rpm, "MANUAL");
         }
 
         if (_deviceState.SlotNumber >= 1 && _deviceState.SlotNumber <= CurveSlots.Count)
@@ -8646,7 +9004,7 @@ public partial class MainWindow : Window
         }
 
         CurveSyncHintText.Text = LibraryMatchesDevice()
-            ? "设备槽位与本地曲线库一致；界面按占空比编辑，RPM 为辅助预览。"
+            ? "设备 SLOT 与本地曲线库一致；界面按占空比编辑，RPM 为辅助预览。"
             : "设备与本地不一致：点“同步到设备（#SLOTS）”下发，或从设备导入。";
     }
 
@@ -8678,14 +9036,14 @@ public partial class MainWindow : Window
             CurveHeaderFeedbackText,
             imported < 0
                 ? "设备未就绪，无法导入"
-                : wasConsistent ? "已导入：与本地一致" : $"已从设备导入 {imported} 个槽位",
+                : wasConsistent ? "已导入：与本地一致" : $"已从设备导入 {imported} 个 SLOT",
             imported >= 0);
     }
 
     private void EditCurveButton_Click(object sender, RoutedEventArgs e)
     {
         // 旧的模态 CurveSlotDialog 入口已改为单窗口内容页，不再 ShowDialog
-        AppendLog(LogLevel.Info, "切换到调速曲线与挡位页面");
+        AppendLog(LogLevel.Info, "切换到调速曲线与 GEAR 页面");
         NavigateTo("Curve");
     }
 
@@ -8779,7 +9137,7 @@ public partial class MainWindow : Window
             _pendingModeAfterSlotsSync = null;
             AppendLog(
                 LogLevel.Info,
-                $"槽位表已同步；设备正由智能、时间表或校准控制输出，不补发 #MODE {target}，电脑端基础已改记为槽位 {target}");
+                $"SLOT 表已同步；设备正由智能、时间表或校准控制输出，不补发 #MODE {target}，电脑端基础已改记为 SLOT {target}");
             return true;
         }
 
@@ -8790,11 +9148,11 @@ public partial class MainWindow : Window
             // 槽位重排/删除后电脑端基础也换成了新序号：记录它，重连不再按旧序号恢复
             SetComputerBase(ComputerBase.ForSlot(target));
             _pendingModeAfterSlotsSync = null;
-            AppendLog(LogLevel.Info, $"槽位同步后已切换模式 {target}");
+            AppendLog(LogLevel.Info, $"SLOT 同步后已切换模式 {target}");
         }
         else
         {
-            AppendLog(LogLevel.Warning, "槽位表已同步，但删除槽位后的 #MODE 切换失败；待下次同步重试");
+            AppendLog(LogLevel.Warning, "SLOT 表已同步，但删除 SLOT 后的 #MODE 切换失败；待下次同步重试");
         }
 
         return ok;
@@ -8804,9 +9162,9 @@ public partial class MainWindow : Window
     {
         if (!_isEnhanced || _serialClient.State != ConnectionState.Connected)
         {
-            UpdateCurveStatus("设备未连接，槽位仅保存在本地");
+            UpdateCurveStatus("设备未连接，SLOT 仅保存在本地");
             UpdateCurveSyncHint();
-            AppendLog(LogLevel.Warning, $"槽位表未下发（{reason}）：设备未连接");
+            AppendLog(LogLevel.Warning, $"SLOT 表未下发（{reason}）：设备未连接");
             return false;
         }
 
@@ -8814,7 +9172,7 @@ public partial class MainWindow : Window
         bool ok = await SendControlCommandAsync(command);
         AppendLog(
             ok ? LogLevel.Info : LogLevel.Warning,
-            ok ? $"已同步槽位表到设备（{reason}）" : $"槽位表同步失败（{reason}）");
+            ok ? $"已同步 SLOT 表到设备（{reason}）" : $"SLOT 表同步失败（{reason}）");
         UpdateCurveStatus(ok ? $"已同步到设备（{reason}）" : $"同步失败（{reason}）");
         UpdateCurveSyncHint();
         if (ok)
@@ -8843,7 +9201,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        await EnterScheduleTakeoverAsync(current, "槽位表已更新");
+        await EnterScheduleTakeoverAsync(current, "SLOT 表已更新");
     }
 
     private void SyncToDeviceButton_Click(object sender, RoutedEventArgs e)
@@ -8911,8 +9269,8 @@ public partial class MainWindow : Window
         UpdateSyncBanner();
         RefreshTray();
         UpdateCurvePageLive();
-        UpdateCurveStatus("已从设备导入槽位");
-        AppendLog(LogLevel.Info, "已从设备导入槽位表到本地曲线库");
+        UpdateCurveStatus("已从设备导入 SLOT");
+        AppendLog(LogLevel.Info, "已从设备导入 SLOT 表到本地曲线库");
         return imported.Count;
     }
 
@@ -8938,15 +9296,23 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!_isEnhanced ||
-            _serialClient.State != ConnectionState.Connected ||
-            _deviceState?.IsManual != true)
+        int duty = (int)Math.Round(BaseDutySlider.Value);
+
+        // 离线或暂停推送（设备拒收 #BASE/#DUTY）：只保存预设风速，重连/恢复后由对账下发（v3.3.2）
+        if (!_isEnhanced || _serialClient.State != ConnectionState.Connected || _isPaused)
+        {
+            SaveManualPresetDuty(duty, pending: true);
+            UpdateSpeedBars();
+            return;
+        }
+
+        if (_deviceState?.IsManual != true)
         {
             return;
         }
 
         // 统一入口：智能关着发 #DUTY（基础立即生效），智能开着发 #BASE 0（只改基准，输出仍由智能决定，E17）
-        await SetManualDutyAsync((int)Math.Round(BaseDutySlider.Value), "软件操作");
+        await SetManualDutyAsync(duty, "软件操作");
         UpdateSpeedBars();
     }
 
@@ -8963,7 +9329,16 @@ public partial class MainWindow : Window
         _dutyDebounceTimer.Stop();
         if (!_noiseCalibrationRunning)
         {
-            await SetManualDutyAsync(duty, "软件操作");
+            if (!_isEnhanced || _serialClient.State != ConnectionState.Connected || _isPaused)
+            {
+                // 离线/暂停：松手即保存预设值，不发命令
+                SaveManualPresetDuty(duty, pending: true);
+            }
+            else
+            {
+                await SetManualDutyAsync(duty, "软件操作");
+            }
+
             _dutyLocalEditUntil = DateTime.Now.AddMilliseconds(700);
         }
 
@@ -8974,13 +9349,29 @@ public partial class MainWindow : Window
 
     private async Task SendOffDutyAsync()
     {
+        int duty = (int)Math.Round(OffDutySlider.Value);
+        _offDutySyncPending = true;
+        if (_settings.OffDutyPercent != duty)
+        {
+            _settings.OffDutyPercent = duty;
+            SettingsStore.Save(_settings);
+        }
+
+        // 断开连接：只保存，重连对账按它下发
         if (!_isEnhanced || _serialClient.State != ConnectionState.Connected)
         {
             return;
         }
 
-        int duty = (int)Math.Round(OffDutySlider.Value);
-        await _serialClient.SendCommandAsync("#OFFDUTY " + duty.ToString(CultureInfo.InvariantCulture));
+        bool ok = await _serialClient.SendCommandAsync("#OFFDUTY " + duty.ToString(CultureInfo.InvariantCulture));
+        if (ok)
+        {
+            _offDutySyncPending = false;
+        }
+        else
+        {
+            AppendLog(LogLevel.Warning, $"关闭占空比 {duty}% 下发失败");
+        }
     }
 
     private void BaseDutySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -9002,15 +9393,22 @@ public partial class MainWindow : Window
             PresetRpmText.Text = string.Create(CultureInfo.InvariantCulture, $"{FanSpec.EstimateRpm(presetDuty):N0} RPM");
         }
 
+        // 离线或暂停：不要求设备状态是 MANUAL，防抖结束后只保存预设值（v3.3.2）
+        if (!_isEnhanced || _serialClient.State != ConnectionState.Connected || _isPaused)
+        {
+            _dutyLocalEditUntil = DateTime.Now.AddMilliseconds(700);
+            _dutyDebounceTimer.Stop();
+            _dutyDebounceTimer.Start();
+            return;
+        }
+
         // 智能开着时拖动期间不发，松手后发一次 #BASE 0 v 再恢复计算；智能关着沿用实时下发和防抖
         if (_baseDutyDragging && _deviceState is { SmartOn: true })
         {
             return;
         }
 
-        if (!_isEnhanced ||
-            _serialClient.State != ConnectionState.Connected ||
-            _deviceState is not { IsManual: true })
+        if (_deviceState is not { IsManual: true })
         {
             return;
         }
@@ -9029,11 +9427,8 @@ public partial class MainWindow : Window
 
         int duty = (int)Math.Round(e.NewValue);
         OffDutyValueText.Text = $"{duty}%";
-        if (!_isEnhanced || _serialClient.State != ConnectionState.Connected)
-        {
-            return;
-        }
 
+        // 断开连接也走同一个防抖：到点只保存（v3.3.2），连上后照旧下发
         _offDutyLocalEditUntil = DateTime.Now.AddMilliseconds(700);
         _offDutyDebounceTimer.Stop();
         _offDutyDebounceTimer.Start();
@@ -9057,30 +9452,52 @@ public partial class MainWindow : Window
     {
         if (!int.TryParse(PeriodTextBox.Text, out int period) || period is < 1 or > 60)
         {
-            PeriodTextBox.Text = (_deviceState?.PeriodSeconds ?? 5).ToString(CultureInfo.InvariantCulture);
+            PeriodTextBox.Text = (_deviceState?.PeriodSeconds ?? _settings.SmartPeriodSeconds ?? 5).ToString(CultureInfo.InvariantCulture);
             AppendLog(LogLevel.Warning, "调速周期必须是 1–60 秒");
+            return;
+        }
+
+        PeriodTextBox.Text = period.ToString(CultureInfo.InvariantCulture);
+
+        // 保存值总是更新（离线编辑后重连对账下发，v3.3.2）
+        bool changed = _settings.SmartPeriodSeconds != period;
+        _settings.SmartPeriodSeconds = period;
+        if (changed)
+        {
+            SettingsStore.Save(_settings);
+        }
+
+        if (!_isEnhanced || _serialClient.State != ConnectionState.Connected)
+        {
+            _periodSyncPending = true;
+            if (changed)
+            {
+                AppendLog(LogLevel.Info, $"调速周期已保存为 {period} 秒（未连接，重连后自动下发）");
+            }
+
             return;
         }
 
         if (_deviceState?.PeriodSeconds == period)
         {
+            _periodSyncPending = false;
             return;
         }
 
-        if (!_isEnhanced || _serialClient.State != ConnectionState.Connected)
-        {
-            PeriodTextBox.Text = (_deviceState?.PeriodSeconds ?? 5).ToString(CultureInfo.InvariantCulture);
-            return;
-        }
-
+        _periodSyncPending = true;
         _ = SendPeriodAsync(period);
     }
 
     private async Task SendPeriodAsync(int period)
     {
         bool ok = await _serialClient.SendCommandAsync("#PERIOD " + period.ToString(CultureInfo.InvariantCulture));
-        if (!ok)
+        if (ok)
         {
+            _periodSyncPending = false;
+        }
+        else
+        {
+            _periodSyncPending = true;
             AppendLog(LogLevel.Warning, "调速周期发送失败");
         }
     }
@@ -9175,6 +9592,111 @@ public partial class MainWindow : Window
             ok
                 ? $"连接对账：PWM 频率 {FormatFrequencyKilohertz(state.FrequencyHz)} → {kilohertz:0.0} kHz"
                 : $"连接对账：PWM 频率写回 {kilohertz:0.0} kHz 失败");
+    }
+
+    /// <summary>
+    /// 连接对账：把 config.json 里保存的高级调控值下发到设备（v3.3.2）。
+    /// 关闭占空比和周期由设备 NVS 保存，设备换了/重置了会回到默认；预设风速只在电脑端基础是 MANUAL 时应用，
+    /// 基础是 SLOT/GEAR 时只保留保存值（切到 MANUAL 时再用），避免对账把自动槽位改成手动。
+    /// 下发成功或设备已是该值时清掉对应的 pending 标记。
+    /// </summary>
+    private async Task ReconcileAdvancedControlsAsync(CoolerDeviceState firstState)
+    {
+        if (_settings.OffDutyPercent is int offDuty &&
+            firstState.OffDuty != Math.Clamp(offDuty, 0, 100))
+        {
+            _offDutySyncPending = false;
+            int target = Math.Clamp(offDuty, 0, 100);
+            bool ok = await _serialClient.SendCommandAsync("#OFFDUTY " + target.ToString(CultureInfo.InvariantCulture));
+            if (!ok)
+            {
+                _offDutySyncPending = true;
+            }
+
+            AppendLog(
+                ok ? LogLevel.Info : LogLevel.Warning,
+                ok
+                    ? $"连接对账：关闭占空比 {firstState.OffDuty}% → {target}%"
+                    : $"连接对账：关闭占空比写回 {target}% 失败");
+        }
+        else
+        {
+            _offDutySyncPending = false;
+        }
+
+        if (_settings.SmartPeriodSeconds is int period && firstState.PeriodSeconds != Math.Clamp(period, 1, 60))
+        {
+            _periodSyncPending = false;
+            int target = Math.Clamp(period, 1, 60);
+            bool ok = await _serialClient.SendCommandAsync("#PERIOD " + target.ToString(CultureInfo.InvariantCulture));
+            if (!ok)
+            {
+                _periodSyncPending = true;
+            }
+
+            AppendLog(
+                ok ? LogLevel.Info : LogLevel.Warning,
+                ok
+                    ? $"连接对账：调速周期 {firstState.PeriodSeconds} 秒 → {target} 秒"
+                    : $"连接对账：调速周期写回 {target} 秒失败");
+        }
+        else
+        {
+            _periodSyncPending = false;
+        }
+
+        if (_settings.ManualPresetDutyPercent is not int preset)
+        {
+            _manualPresetSyncPending = false;
+            return;
+        }
+
+        preset = Math.Clamp(preset, 0, 100);
+        // 基础不是 MANUAL（电脑记录是槽位/挡位，或没有记录而设备停在槽位/挡位）时不动设备基础：
+        // #BASE/#DUTY 会顺带把基础改成手动，那不是“对账”，是覆盖用户选好的模式。
+        // 注意 GEAR 帧的 IsManual 也是 true（GearNumber>0），必须再排掉挡位基础。
+        bool appliesToManual = _computerBase is { } recorded
+            ? recorded.Manual && recorded.GearNumber == 0
+            : firstState.IsManual && firstState.GearNumber == 0;
+        if (!appliesToManual)
+        {
+            _manualPresetSyncPending = false;
+            AppendLog(LogLevel.Info, $"连接对账：预设风速 {preset}% 已保存，当前基础不是 MANUAL，不覆盖设备");
+            return;
+        }
+
+        _manualPresetSyncPending = false;
+        bool alreadyManual = firstState.IsManual && firstState.GearNumber == 0 && firstState.ManualDuty == preset;
+        if (alreadyManual)
+        {
+            // 设备已是这个预设：只把电脑端基础记录对齐，不再发命令
+            if (_computerBase is null || _computerBase.Value.Duty != preset)
+            {
+                SetComputerBase(ComputerBase.ForManual(preset));
+            }
+
+            return;
+        }
+
+        if (_computerBase is null || _computerBase.Value.Duty != preset)
+        {
+            SetComputerBase(ComputerBase.ForManual(preset));
+        }
+
+        string command = firstState.SmartOn
+            ? $"#BASE 0 {preset.ToString(CultureInfo.InvariantCulture)}"
+            : $"#DUTY {preset.ToString(CultureInfo.InvariantCulture)}";
+        bool presetOk = await _serialClient.SendCommandAsync(command);
+        if (!presetOk)
+        {
+            _manualPresetSyncPending = true;
+        }
+
+        AppendLog(
+            presetOk ? LogLevel.Info : LogLevel.Warning,
+            presetOk
+                ? $"连接对账：预设风速 {firstState.ManualDuty}% → {preset}%（{command}）"
+                : $"连接对账：预设风速写回 {preset}% 失败（{command}）");
     }
 
     private void RefreshTray()
@@ -9291,20 +9813,104 @@ public partial class MainWindow : Window
         await _serialClient.ConnectAsync(selected.PortName, selected.BluetoothMac, selected.DisplayName, _settings.AutoReconnect);
     }
 
-    private void TogglePause()
+    /// <summary>
+    /// 托盘「暂停推送温度」（v3.3.2）：只停温度推送与智能计算，蓝牙保持连接，设备 Mode 行显示 PAUSE。
+    /// 暂停开始：发 #PAUSE 1（仅 v4 且设备回显 paused 时），本地不落盘、不弹通知，只记日志；
+    /// 恢复：先发 #PAUSE 0，再走连接对账同一条路径按电脑状态重新下发基础/智能/时间表。
+    /// 暂停状态不持久化：重启程序自动恢复推送（21.6 #2）。
+    /// </summary>
+    private async void TogglePause()
     {
-        bool resuming = _isPaused;
-        _isPaused = !_isPaused;
-        ClearSmartOverride();
-        _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
-        AppendLog(LogLevel.Info, _isPaused ? "已暂停向散热器推送温度（仅保留本地监测）" : "已恢复向散热器推送温度");
-        RefreshTray();
-        UpdateModeButtonsFromState();
-        UpdateSmartUi();
-
-        if (resuming)
+        try
         {
-            ResendScheduleAfterPauseResume();
+            if (_noiseCalibrationRunning)
+            {
+                AppendLog(LogLevel.Warning, "噪音校准进行中，不能暂停或恢复温度推送");
+                return;
+            }
+
+            bool resuming = _isPaused;
+            _isPaused = !_isPaused;
+            ClearSmartOverride();
+            _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
+            // 未连接/还没握手时 SendPauseAsync 直接返回 false，不能把它说成“固件不支持暂停命令”
+            bool connected = _serialClient.State == ConnectionState.Connected && _isEnhanced;
+
+            if (!resuming)
+            {
+                bool sent = await _serialClient.SendPauseAsync(true);
+                if (sent)
+                {
+                    AppendLog(LogLevel.Info, "已暂停向散热器推送温度（仅保留本地监测，已发送 #PAUSE 1）");
+                }
+                else if (!connected)
+                {
+                    AppendLog(LogLevel.Info, "已暂停向散热器推送温度（仅保留本地监测；未连接，未发送 #PAUSE 1）");
+                }
+                else if (_serialClient.SupportsPause)
+                {
+                    AppendLog(LogLevel.Warning, "已暂停向散热器推送温度（仅保留本地监测；#PAUSE 1 下发失败，设备可能晚一步进入暂停）");
+                }
+                else
+                {
+                    AppendLog(LogLevel.Info, "已暂停向散热器推送温度（仅保留本地监测；固件不支持暂停命令，未发送 #PAUSE）");
+                }
+            }
+            else
+            {
+                bool cleared = await _serialClient.SendPauseAsync(false);
+                if (cleared)
+                {
+                    AppendLog(LogLevel.Info, "已恢复向散热器推送温度（已发送 #PAUSE 0，按电脑状态重新下发）");
+                }
+                else if (!connected)
+                {
+                    AppendLog(LogLevel.Info, "已恢复向散热器推送温度（未连接，无需 #PAUSE 0；连上后按电脑状态对账）");
+                }
+                else if (_serialClient.SupportsPause)
+                {
+                    AppendLog(LogLevel.Warning, "恢复失败：#PAUSE 0 未确认，保持暂停状态；请稍后重试或重新连接");
+                }
+                else
+                {
+                    AppendLog(LogLevel.Info, "已恢复向散热器推送温度（固件不支持暂停命令，无需 #PAUSE 0）");
+                }
+
+                // 已连接且固件支持暂停，但 #PAUSE 0 没确认：设备仍会拒收 #MODE/#BASE/#DUTY，
+                // 不能按“已恢复”继续对账。把本地也退回暂停态，两端一致，等用户重试或重连。
+                if (!cleared && connected && _serialClient.SupportsPause)
+                {
+                    _isPaused = true;
+                    _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
+                    RefreshTray();
+                    UpdateModeButtonsFromState();
+                    UpdateSmartUi();
+                    UpdateHeaderStatus();
+                    UpdateControlAvailability();
+                    return;
+                }
+
+                if (_deviceState is { } state && connected)
+                {
+                    // 同一条对账路径：按电脑端基础/智能/时间表覆盖设备暂停期间的改动
+                    await ReconcileAfterReconnectAsync(state, pauseAlreadyCleared: cleared);
+                }
+                else
+                {
+                    // 没有设备状态（未连接/还没握手）：只做本地时间表评估兜底
+                    ResendScheduleAfterPauseResume();
+                }
+            }
+
+            RefreshTray();
+            UpdateModeButtonsFromState();
+            UpdateSmartUi();
+            UpdateHeaderStatus();
+            UpdateControlAvailability();
+        }
+        catch (Exception ex)
+        {
+            AppendLog(LogLevel.Warning, $"暂停/恢复温度推送失败：{ex.Message}");
         }
     }
 
@@ -9488,6 +10094,9 @@ public partial class MainWindow : Window
             thumb.DragStarted += BaseDutyThumb_DragStarted;
             thumb.DragCompleted += BaseDutyThumb_DragCompleted;
         }
+
+        // 启动时先把保存的高级调控值显示出来（v3.3.2）：未连接也能看到并继续编辑
+        ApplySavedAdvancedControlValues();
     }
 
     private void ClampToWorkArea()

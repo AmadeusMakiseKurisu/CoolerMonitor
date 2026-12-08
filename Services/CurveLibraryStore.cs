@@ -344,7 +344,7 @@ public static class CurveLibraryStore
         string offsetText = droppedOffsets.Count == 0
             ? "旧学习偏移均为 0，无需丢弃"
             : $"丢弃旧学习偏移 {string.Join("、", droppedOffsets.Select(v => v.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture)))}（所有基础从 0 开始）";
-        report = $"删除时间表 SmartConfig {removedConfigs} 份；时间表 {scheduleCount} 条智能三态重置为继承（移除旧开关 {removedSwitches} 个）；{offsetText}；生成挡位 Id {generatedGearIds} 个";
+        report = $"删除时间表 SmartConfig {removedConfigs} 份；时间表 {scheduleCount} 条智能三态重置为继承（移除旧开关 {removedSwitches} 个）；{offsetText}；生成 GEAR Id {generatedGearIds} 个";
         return root.ToJsonString();
     }
 

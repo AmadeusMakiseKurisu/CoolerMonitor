@@ -52,6 +52,26 @@ public sealed class NotificationCenter
     /// <summary>有新通知加入（列表头），参数就是新条目；浮窗播放由集成方决定。</summary>
     public event Action<NoticeItem>? Shown;
 
+    /// <summary>
+    /// 卡片正文去重（v3.3.2）：卡片顶部已经显示来源标签时，正文里同名的“设备端：”“电脑端：”前缀
+    /// 是重复信息，去掉再显示；日志仍用调用方传入的原文（带前缀）。其它来源不动。
+    /// </summary>
+    public static string StripSourcePrefix(string? text, string? source)
+    {
+        string content = text ?? string.Empty;
+        string normalizedSource = string.IsNullOrWhiteSpace(source) ? "系统" : source.Trim();
+        if (normalizedSource is "设备端" or "电脑端")
+        {
+            string prefix = normalizedSource + "：";
+            if (content.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return content[prefix.Length..].TrimStart();
+            }
+        }
+
+        return content;
+    }
+
     /// <param name="source">卡片顶部显示的来源（时间表、智能调节、设备端、系统等），为空时按「系统」处理。</param>
     public void Notify(string text, ToastTone tone = ToastTone.Info, bool markUnread = true, string source = "系统")
     {

@@ -12,6 +12,8 @@ public sealed class SlotRowViewModel : INotifyPropertyChanged
     private bool _isNameValid = true;
     private string? _nameError;
     private bool _deleteArmed;
+    private bool _isActiveBase;
+    private bool _isScheduleTarget;
 
     public int Position
     {
@@ -144,6 +146,41 @@ public sealed class SlotRowViewModel : INotifyPropertyChanged
     }
 
     public string DeleteLabel => _deleteArmed ? "×" : "−";
+
+    /// <summary>
+    /// 行首绿色活动条（只用于界面，不持久化）：当前设备基础就是这个槽位。
+    /// 由 MainWindow.UpdateRowActivityIndicators 按设备状态写入。
+    /// </summary>
+    public bool IsActiveBase
+    {
+        get => _isActiveBase;
+        set
+        {
+            if (_isActiveBase == value)
+            {
+                return;
+            }
+
+            _isActiveBase = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>当前时间表接管目标是否指向这个槽位（只用于界面，不持久化）。</summary>
+    public bool IsScheduleTarget
+    {
+        get => _isScheduleTarget;
+        set
+        {
+            if (_isScheduleTarget == value)
+            {
+                return;
+            }
+
+            _isScheduleTarget = value;
+            OnPropertyChanged();
+        }
+    }
 
     public void SetNameValidation(bool valid, string? error)
     {

@@ -388,6 +388,8 @@ public sealed class GearProfile : INotifyPropertyChanged
     private string _name = string.Empty;
     private int _dutyPercent;
     private bool _deleteArmed;
+    private bool _isActiveBase;
+    private bool _isScheduleTarget;
 
     /// <summary>
     /// 稳定身份：v4 起挡位按 Id 归属学习状态/基础覆盖；拖动重排只改 No，不改 Id。
@@ -495,6 +497,43 @@ public sealed class GearProfile : INotifyPropertyChanged
 
     [JsonIgnore]
     public string DeleteLabel => _deleteArmed ? "×" : "−";
+
+    /// <summary>
+    /// 行首绿色活动条（只用于界面，不持久化）：v3.3.2 起挡位行也标出“当前基础”和“时间表接管目标”。
+    /// 由 MainWindow.UpdateRowActivityIndicators 按设备状态与 _scheduleOccurrence 写入。
+    /// </summary>
+    [JsonIgnore]
+    public bool IsActiveBase
+    {
+        get => _isActiveBase;
+        set
+        {
+            if (_isActiveBase == value)
+            {
+                return;
+            }
+
+            _isActiveBase = value;
+            OnPropertyChanged(nameof(IsActiveBase));
+        }
+    }
+
+    /// <summary>当前时间表接管目标是否指向这个挡位（只用于界面，不持久化）。</summary>
+    [JsonIgnore]
+    public bool IsScheduleTarget
+    {
+        get => _isScheduleTarget;
+        set
+        {
+            if (_isScheduleTarget == value)
+            {
+                return;
+            }
+
+            _isScheduleTarget = value;
+            OnPropertyChanged(nameof(IsScheduleTarget));
+        }
+    }
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -972,7 +1011,8 @@ public sealed class CurveLibrary
             string name = gear.Name?.Trim() ?? string.Empty;
             if (!NameRules.IsValidGearName(name, out _))
             {
-                name = MakeUniqueGearName($"挡位{normalizedGears.Count + 1}", usedGearNames);
+                // 默认名用 PRESET n：界面已经带“GEAR 序号”前缀，避免“GEAR n · GEAR n”重复（v3.3.2 终审）
+                name = MakeUniqueGearName($"PRESET {normalizedGears.Count + 1}", usedGearNames);
             }
             else if (!usedGearNames.Add(name))
             {
@@ -1267,6 +1307,12 @@ public sealed class CoolerDeviceState
     /// <summary>时间表总开关回显（协议 v4 的 smaster=1/0）；v3 帧缺字段时为 null（未知）。</summary>
     public bool? ScheduleMasterOn { get; init; }
 
+    /// <summary>
+    /// 电脑是否已通过 #PAUSE 1 暂停推送（协议 v4 的 paused=1/0）。
+    /// null 表示设备帧里没有这个字段（v3 旧固件），即旧固件不支持暂停命令。
+    /// </summary>
+    public bool? Paused { get; init; }
+
     /// <summary>设备绘制时钟用的时间表状态（协议 v4 的 sstate）；v3 帧缺字段为 Unknown。</summary>
     public DeviceScheduleState ScheduleState { get; init; } = DeviceScheduleState.Unknown;
 
@@ -1302,13 +1348,13 @@ public static class NameRules
         string trimmed = name?.Trim() ?? string.Empty;
         if (trimmed.Length == 0)
         {
-            error = "挡位名称不能为空";
+            error = "GEAR 名称不能为空";
             return false;
         }
 
         if (trimmed.Length > GearNameMax)
         {
-            error = $"挡位名称最多 {GearNameMax} 个字符";
+            error = $"GEAR 名称最多 {GearNameMax} 个字符";
             return false;
         }
 
@@ -1316,7 +1362,7 @@ public static class NameRules
         {
             if (char.IsControl(c))
             {
-                error = "挡位名称不能包含控制字符";
+                error = "GEAR 名称不能包含控制字符";
                 return false;
             }
         }
