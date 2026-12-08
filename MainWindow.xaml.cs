@@ -190,7 +190,18 @@ public partial class MainWindow : Window
     // 通知与监控页的两条风速
     private readonly NotificationCenter _notifications = new();
     private const double SmartSpeedRowHeight = 24;                  // 智能风速行展开后的高度
+    private const double ModeRowDimOpacity = 0.55;                  // 模式行离线/暂停时的变暗程度（计划 1.6）
     private bool _smartSpeedRowShown;                               // 智能风速行当前是否展开
+
+    // v3.3.3 风速条冻结（计划 1.5）：live 时每帧写快照，中途断开/暂停后一律显示这份最后的数值
+    private bool _speedFlowSnapshotValid;      // 是否已经有可冻结的实时快照
+    private int _speedFlowPresetDuty;          // 最后一帧在线的预设风速
+    private int _speedFlowActualDuty;          // 最后一帧在线的实际风速
+    private int? _speedFlowActualRpm;          // 最后一帧在线的转速
+
+    // 预设滑杆的“用户自己动过”标记：_manualPresetSyncPending 在启动时也会被置上（待对账），
+    // 不能拿它当编辑中的依据，否则从未连接时会显示“预设 0%”而不是“预设 --”（评审 finding 1）。
+    private bool _presetDutyUserEdit;
 
     /// <summary>
     /// 电脑最后一条成功下发的基础（槽位/挡位/手动基准）。重连对账时用它覆盖设备的离线改动；
@@ -1251,6 +1262,10 @@ public partial class MainWindow : Window
                 _deviceSessionReconciled = false;
                 _baseDutyDragging = false;
                 ClearSmartOverride();
+                // 新会话还没有任何一帧：不能让托盘沿用上次会话的占空比画百分比（计划 1.7 的
+                // “握手未出首帧 → 默认图标 + 绿点”）。风速条本身仍显示冻结快照，首帧到齐后转实时。
+                _actualDutyCycle = null;
+                _actualRpm = null;
                 break;
 
             case ConnectionState.Connecting:
@@ -1293,13 +1308,13 @@ public partial class MainWindow : Window
                 _lastAutoSlotsCommand = null;
                 _pendingModeAfterSlotsSync = null;
                 _slotsSyncTimer.Stop();
-                PresetDutyText.Text = "预设 --";
-                PresetRpmText.Text = "-- RPM";
-                DutyValueText.Text = _actualDutyCycle is int lastActual ? $"实际 {lastActual}%" : "实际 --";
-                SetRpmDisplays(_actualDutyCycle, _actualRpm);
-                SetBaseDutySliderValue(0);
-                // 断开后显示保存的预设风速/关闭占空比/周期/频率，供离线编辑（v3.3.2）
-                ApplySavedAdvancedControlValues();
+                // 断开后不硬回 “--”/0：有实时快照就保留最后一帧（计划 1.5），冻结与降饱和由 UpdateSpeedBars 处理。
+                // 从未连接时才回显保存的关闭占空比/周期/频率；预设风速仍留在配置里，重连对账下发。
+                if (!_speedFlowSnapshotValid)
+                {
+                    ApplySavedAdvancedControlValues();
+                }
+
                 _lastSmartSentDuty = null;
                 _lastSmartDecision = null;
                 _baseDutyDragging = false;
@@ -1422,17 +1437,23 @@ public partial class MainWindow : Window
         _syncingFromState = true;
         try
         {
-            // 本地改过、还没和设备对过账的值（v3.3.2 离线高级调控）：不要被设备旧值盖掉
-            if (!_manualPresetSyncPending &&
-                !_baseDutyDragging &&
-                DateTime.Now >= _dutyLocalEditUntil &&
-                !_dutyDebounceTimer.IsEnabled)
+            // 暂停推送期间设备仍每 200ms 发 #STATE：两条风速条的数值只在实时状态下更新，
+            // 否则冻结会被 5Hz 的帧冲掉（计划 1.5，坑 #5）
+            if (IsSpeedFlowLive)
             {
-                SetBaseDutySliderValue(ResolveBaseDutyForDisplay());
+                // 本地改过、还没和设备对过账的值（v3.3.2 离线高级调控）：不要被设备旧值盖掉
+                if (!_manualPresetSyncPending &&
+                    !_baseDutyDragging &&
+                    DateTime.Now >= _dutyLocalEditUntil &&
+                    !_dutyDebounceTimer.IsEnabled)
+                {
+                    SetBaseDutySliderValue(ResolveBaseDutyForDisplay());
+                }
+
+                DutyValueText.Text = $"实际 {state.Duty}%";
+                SetRpmDisplays(state.Duty, _actualRpm);
             }
 
-            DutyValueText.Text = $"实际 {state.Duty}%";
-            SetRpmDisplays(state.Duty, _actualRpm);
             if (!_offDutySyncPending &&
                 DateTime.Now >= _offDutyLocalEditUntil &&
                 !_offDutyDebounceTimer.IsEnabled)
@@ -2171,13 +2192,17 @@ public partial class MainWindow : Window
         int convertedRpm = FanSpec.EstimateRpm(duty);
         _actualRpm = convertedRpm;
 
-        // 实际输出始终显示；基准条在拖动或防抖期间让用户自己的数值占优，等下一次稳定上报再对齐
-        SmartSpeedBar.Value = duty;
-        DutyValueText.Text = $"实际 {duty}%";
-        SetRpmDisplays(duty, convertedRpm);
-        if (!_baseDutyDragging && DateTime.Now >= _dutyLocalEditUntil && !_dutyDebounceTimer.IsEnabled)
+        // 实际输出始终显示；基准条在拖动或防抖期间让用户自己的数值占优，等下一次稳定上报再对齐。
+        // 暂停推送时设备仍每 200ms 发 #RPM，界面数值只在实时状态更新（计划 1.5，坑 #5）
+        if (IsSpeedFlowLive)
         {
-            SetBaseDutySliderValue(ResolveBaseDutyForDisplay());
+            SmartSpeedBar.Value = duty;
+            DutyValueText.Text = $"实际 {duty}%";
+            SetRpmDisplays(duty, convertedRpm);
+            if (!_baseDutyDragging && DateTime.Now >= _dutyLocalEditUntil && !_dutyDebounceTimer.IsEnabled)
+            {
+                SetBaseDutySliderValue(ResolveBaseDutyForDisplay());
+            }
         }
 
         RefreshTray();
@@ -2343,11 +2368,11 @@ public partial class MainWindow : Window
         // 暂停推送时设备控制层面等同离线：基础/智能/时间表都不能下发（#MODE/#BASE/#SMART/#SCHED 会被拒）
         bool canSendBase = canSend && !_isPaused;
 
-        ModeButtonsPanel.IsEnabled = canSendBase;
-        // 基准风速条：在线时只在基础是 MANUAL 且不是挡位时能拖；离线时允许编辑预设值
-        BaseDutySlider.IsEnabled = canEdit &&
-                                   (!connected || _deviceState is { IsManual: true, GearNumber: 0 }) &&
-                                   !IsScheduleTakeoverActive;
+        // 模式行（计划 1.6）：只有校准期禁用；离线/暂停一律保持可编辑，只做变暗。
+        ModeButtonsPanel.IsEnabled = canEdit;
+        ModeButtonsPanel.Opacity = canSendBase ? 1.0 : ModeRowDimOpacity;
+        // 基准风速条：在线时只在基础是 MANUAL 且不是挡位时能拖；离线/暂停/从未连接仍允许编辑预设值
+        BaseDutySlider.IsEnabled = CanDragPresetDuty();
         OffDutySlider.IsEnabled = canEdit;
         PeriodTextBox.IsEnabled = canEdit;
         FrequencyTextBox.IsEnabled = canEdit;
@@ -2360,8 +2385,9 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 启动/断开时把保存的高级调控值显示到控件上（v3.3.2）：预设风速、关闭占空比、周期、频率。
-    /// 没有保存值（旧 config.json 缺键）时保持原样，由设备状态或默认值决定。
+    /// 启动/断开时把保存的高级调控值显示到控件上（v3.3.2）：关闭占空比、周期、频率。
+    /// v3.3.3（计划 1.5）：预设风速不再在这里回显——从未连接时两条风速条一律 0 / “--”，
+    /// 保存值仍留在 config.json 里，重连对账时下发；用户拖动后立即显示当前值。
     /// </summary>
     private void ApplySavedAdvancedControlValues()
     {
@@ -2374,22 +2400,6 @@ public partial class MainWindow : Window
         _syncingFromState = true;
         try
         {
-            if (_settings.ManualPresetDutyPercent is int preset)
-            {
-                BaseDutySlider.Value = preset;
-                if (PresetDutyText is not null)
-                {
-                    PresetDutyText.Text = $"预设 {preset}%";
-                }
-
-                if (PresetRpmText is not null)
-                {
-                    PresetRpmText.Text = string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"{FanSpec.EstimateRpm(preset):N0} RPM");
-                }
-            }
-
             if (_settings.OffDutyPercent is int offDuty)
             {
                 OffDutySlider.Value = offDuty;
@@ -2455,8 +2465,41 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 两条风速条：预设条显示配置里定的风速，智能风速条显示设备的实际输出；智能生效（且不在校准）时
-    /// 第二行展开并淡入，不生效时收起、不占高度。数值、可用性和动效开关每次状态变化都刷新。
+    /// 风速条是否处于“实时”状态（计划 1.5）：已连接、握手通过、有设备状态且没有暂停推送。
+    /// 只有实时帧才更新快照；暂停时设备仍每 200ms 发 #STATE/#RPM，不能让它把冻结值冲掉。
+    /// </summary>
+    private bool IsSpeedFlowLive =>
+        _isEnhanced &&
+        _serialClient.State == ConnectionState.Connected &&
+        _deviceState is not null &&
+        !_isPaused;
+
+    /// <summary>预设风速条能否拖动：接管中与校准期锁定；实时基础不是自由手动时也锁定，离线/暂停仍可编辑。</summary>
+    private bool CanDragPresetDuty() =>
+        !IsScheduleTakeoverActive &&
+        !_noiseCalibrationRunning &&
+        (!IsSpeedFlowLive || _deviceState is { IsManual: true, GearNumber: 0 });
+
+    /// <summary>预设风速的文字读数；hasValue=false 时统一显示 “--”。</summary>
+    private void SetPresetDisplay(int duty, bool hasValue)
+    {
+        if (PresetDutyText is not null)
+        {
+            PresetDutyText.Text = hasValue ? $"预设 {duty}%" : "预设 --";
+        }
+
+        if (PresetRpmText is not null)
+        {
+            PresetRpmText.Text = hasValue
+                ? string.Create(CultureInfo.InvariantCulture, $"{FanSpec.EstimateRpm(duty):N0} RPM")
+                : "-- RPM";
+        }
+    }
+
+    /// <summary>
+    /// 两条风速条（计划 1.4 / 1.5）：预设条显示配置里定的风速，智能风速条显示设备的实际输出；
+    /// 智能条是否展开只看智能开关，离线/暂停照常显示（校准期保持隐藏）。
+    /// 数值三级解析：实时帧 → 冻结快照 → 从未连接（0 / “--”）；用户拖动优先于冻结值。
     /// </summary>
     private void UpdateSpeedBars()
     {
@@ -2466,67 +2509,116 @@ public partial class MainWindow : Window
         }
 
         CoolerDeviceState? state = _deviceState;
-        bool connected = _isEnhanced && _serialClient.State == ConnectionState.Connected && state is not null;
-        // 未连接时预设条显示保存值（v3.3.2 离线编辑），没有保存值时保持“--”
-        int presetDuty = connected ? ResolveBaseDutyForDisplay() : (_settings.ManualPresetDutyPercent ?? 0);
-        bool hasPresetDuty = connected || _settings.ManualPresetDutyPercent.HasValue;
+        bool live = IsSpeedFlowLive;
 
-        // 拖动或防抖期间让用户自己的数值占优，别被还没回显的旧设备状态顶回去
-        bool localPresetEdit = _baseDutyDragging ||
-                               _manualPresetSyncPending ||
-                               DateTime.Now < _dutyLocalEditUntil ||
-                               _dutyDebounceTimer.IsEnabled;
-        if (!localPresetEdit)
+        // 用户自己的数值占优，别被还没回显的旧设备状态顶回去（v3.3.2 离线编辑）。
+        // 注意 _manualPresetSyncPending 在启动时也会为真（只是“待对账”标记），
+        // 不能单独把它当成编辑中，否则从未连接时会显示“预设 0%”而不是“预设 --”：
+        // 只有实时状态下还欠对账、或用户真的动过滑杆时才算编辑优先。
+        bool presetEditInFlight = _baseDutyDragging ||
+                                  DateTime.Now < _dutyLocalEditUntil ||
+                                  _dutyDebounceTimer.IsEnabled;
+        bool localPresetEdit = presetEditInFlight ||
+                               (_presetDutyUserEdit && (!live || _manualPresetSyncPending));
+
+        // 预设值：实时取配置值；离线/暂停用最后一帧快照；从未连接为 0 / “--”
+        int presetDuty;
+        bool hasPresetDuty;
+        if (live)
         {
-            SetBaseDutySliderValue(presetDuty);
-            if (PresetDutyText is not null)
-            {
-                PresetDutyText.Text = hasPresetDuty ? $"预设 {presetDuty}%" : "预设 --";
-            }
-
-            if (PresetRpmText is not null)
-            {
-                PresetRpmText.Text = hasPresetDuty
-                    ? string.Create(CultureInfo.InvariantCulture, $"{FanSpec.EstimateRpm(presetDuty):N0} RPM")
-                    : "-- RPM";
-            }
+            presetDuty = ResolveBaseDutyForDisplay();
+            hasPresetDuty = true;
+        }
+        else if (_speedFlowSnapshotValid)
+        {
+            presetDuty = _speedFlowPresetDuty;
+            hasPresetDuty = true;
+        }
+        else
+        {
+            presetDuty = 0;
+            hasPresetDuty = false;
         }
 
-        // 智能风速行的百分比、滑条和转速必须来自同一份设备实际值；
-        // #RPM 可能比 #STATE 更新，优先用 _actualDutyCycle/_actualRpm，只有还没有实际值时才退回当前 #STATE。
-        int? actualDutyForDisplay = _actualDutyCycle;
-        if (actualDutyForDisplay is null && connected && state is not null)
+        if (localPresetEdit)
         {
-            actualDutyForDisplay = state.Duty;
+            // 冻结态下用户仍可拖动（v3.3.2 离线编辑）：显示滑杆当前值，松手后持久化、重连对账下发
+            SetPresetDisplay((int)Math.Round(BaseDutySlider.Value), true);
+        }
+        else
+        {
+            SetBaseDutySliderValue(presetDuty);
+            SetPresetDisplay(presetDuty, hasPresetDuty);
+        }
+
+        // 实时且不需要用户值占优：本地编辑已经结束，清掉标记，之后按设备值显示
+        if (live && !localPresetEdit)
+        {
+            _presetDutyUserEdit = false;
+        }
+
+        // 智能风速行的百分比、滑条和转速必须来自同一份设备实际值：
+        // 实时优先 _actualDutyCycle/_actualRpm（#RPM 可能比 #STATE 新），没有实际值时才退回 #STATE；
+        // 冻结态用快照；从未连接不显示数值。
+        int? actualDutyForDisplay;
+        int? actualRpm;
+        if (live)
+        {
+            actualDutyForDisplay = _actualDutyCycle;
+            if (actualDutyForDisplay is null && state is not null)
+            {
+                actualDutyForDisplay = state.Duty;
+            }
+
+            actualRpm = _actualRpm;
+            if (actualRpm is null && actualDutyForDisplay.HasValue)
+            {
+                actualRpm = FanSpec.EstimateRpm(actualDutyForDisplay.Value);
+            }
+        }
+        else if (_speedFlowSnapshotValid)
+        {
+            actualDutyForDisplay = _speedFlowActualDuty;
+            actualRpm = _speedFlowActualRpm;
+        }
+        else
+        {
+            actualDutyForDisplay = null;
+            actualRpm = null;
+        }
+
+        // 快照只在实时帧里写；冻结期间 #STATE/#RPM 继续到来也不会改这份值
+        if (live)
+        {
+            _speedFlowPresetDuty = presetDuty;
+            if (actualDutyForDisplay.HasValue)
+            {
+                _speedFlowActualDuty = actualDutyForDisplay.Value;
+                _speedFlowActualRpm = actualRpm;
+                _speedFlowSnapshotValid = true;
+            }
         }
 
         int actualDuty = actualDutyForDisplay ?? 0;
-        int? actualRpm = _actualRpm;
-        if (actualRpm is null && actualDutyForDisplay.HasValue)
-        {
-            actualRpm = FanSpec.EstimateRpm(actualDuty);
-        }
-
         if (DutyValueText is not null)
         {
-            DutyValueText.Text = connected
-                ? $"实际 {actualDuty}%"
-                : _actualDutyCycle is int lastDuty ? $"实际 {lastDuty}%" : "实际 --";
+            DutyValueText.Text = actualDutyForDisplay.HasValue ? $"实际 {actualDuty}%" : "实际 --";
         }
 
         // 同一行的转速和右上角 FAN 卡片也用这份实际值，避免百分比与 RPM 来自不同帧
         SetRpmDisplays(actualDutyForDisplay, actualRpm);
 
-        BaseDutySlider.IsEnabled = connected &&
-                                   state is { IsManual: true, GearNumber: 0 } &&
-                                   !IsScheduleTakeoverActive &&
-                                   !_noiseCalibrationRunning;
+        BaseDutySlider.IsEnabled = CanDragPresetDuty();
 
-        bool smartActive = connected && state is { } device && device.Calibration == 0 && IsSmartActiveForUi(device);
+        // 智能条展开只看智能开关（计划 1.4）：校准期照旧隐藏
+        bool smartVisible = IsAutoSegmentLit && (state is null || state.Calibration == 0);
         SmartSpeedBar.Value = actualDuty;
-        SmartSpeedBar.IsSmartActive = smartActive;
+        SmartSpeedBar.IsSmartActive = smartVisible;
         SmartSpeedBar.IsAnimationEnabled = _settings.SmartSpeedAnimation && IsMainWindowOpen;
-        UpdateSmartSpeedRow(smartActive);
+        UpdateSmartSpeedRow(smartVisible);
+
+        // 降饱和只在“曾经实时、现在不是”时生效；启动从未连接不降饱和
+        FlowingGradientAnimation.IsDimmed = _speedFlowSnapshotValid && !live;
     }
 
     /// <summary>智能风速行的展开 / 收起：0.3 秒展开并淡入，0.25 秒淡出并收拢，下方控件跟着平滑移动。</summary>
@@ -2847,6 +2939,22 @@ public partial class MainWindow : Window
                 : ModeTagManual)
             : ModeTagSlot + state.SlotNumber.ToString(CultureInfo.InvariantCulture);
 
+    /// <summary>
+    /// 电脑记忆中的基础对应模式行里的哪一段（离线/暂停时点亮用，计划 1.6）：
+    /// Slot → slot n、Gear → gear n、Manual → manual。没有电脑记录时退回当前设备帧
+    /// （暂停期间设备仍发 #STATE，这样显示与在线一致，不会整段熄灭）；离线且无状态时不点亮。
+    /// </summary>
+    private string? GetComputerBaseTag() =>
+        _computerBase is { } recorded
+            ? recorded.Manual
+                ? (recorded.GearNumber > 0
+                    ? ModeTagGear + recorded.GearNumber.ToString(CultureInfo.InvariantCulture)
+                    : ModeTagManual)
+                : ModeTagSlot + recorded.SlotNumber.ToString(CultureInfo.InvariantCulture)
+            : _deviceState is { } state
+                ? GetBaseTag(state)
+                : null;
+
     /// <summary>时间表目标对应模式行里的哪一段。</summary>
     private static string? GetTakeoverTargetTag(ScheduleEntry entry)
     {
@@ -2892,28 +3000,34 @@ public partial class MainWindow : Window
     /// <summary>界面上的智能是否生效：优先用点击后的“即将生效”值，否则看设备上报。</summary>
     private bool IsSmartActiveForUi(CoolerDeviceState state) => EffectiveSmartOverride ?? IsSmartActive(state);
 
+    /// <summary>设备基础是否可作界面依据（计划 1.6）：已连接、握手通过且没有暂停推送。</summary>
+    private bool IsDeviceAuthoritative =>
+        _isEnhanced &&
+        _serialClient.State == ConnectionState.Connected &&
+        !_isPaused;
+
     /// <summary>
-    /// AUTO 段是否点亮：设备 smart 为 1，或 sched 为 1 且该时段的有效智能为开；没有设备状态时看开关本身。
-    /// 接管中按“时间表三态 > 全局”解析：Inherit 用全局 Smart.Enabled，ForceOn/ForceOff 覆盖全局。
+    /// AUTO 段是否点亮：设备为实时依据时按设备上报（含点击后的“即将生效”值）；
+    /// 否则（离线/暂停/从未连接）按全局 Smart.Enabled（计划 1.6，覆盖原来按 state 判据的分支）。
     /// </summary>
     private bool IsAutoSegmentLit =>
-        _deviceState is { } state && _serialClient.State == ConnectionState.Connected
+        IsDeviceAuthoritative && _deviceState is { } state
             ? IsSmartActiveForUi(state)
-            : _scheduleOccurrence is { } current
-                ? ResolveScheduleSmart(current.Entry)
-                : Smart.Enabled;
+            : Smart.Enabled;
 
     /// <summary>
     /// 按设备上报点亮：基础段只亮一个，接管中改亮该时段的目标；AUTO、SCHED 各自独立；
-    /// 接管中整行换成橘色系。
+    /// 接管中整行换成橘色系。设备不是实时依据（离线/暂停）时改按电脑记忆的基础点亮，
+    /// 这样离线点的选择不会被下一帧 #STATE 弹回（计划 1.6）。
     /// </summary>
     private void UpdateModeButtonsFromState()
     {
-        CoolerDeviceState? state = _serialClient.State == ConnectionState.Connected ? _deviceState : null;
+        bool authoritative = IsDeviceAuthoritative;
+        CoolerDeviceState? state = authoritative ? _deviceState : null;
         bool takeover = IsScheduleTakeoverActive;
         string? activeTag = takeover && _scheduleOccurrence is { } current
             ? GetTakeoverTargetTag(current.Entry)
-            : state is null ? null : GetBaseTag(state);
+            : state is null ? GetComputerBaseTag() : GetBaseTag(state);
 
         _rebuildingModeButtons = true;
         foreach (FrameworkElement element in EnumerateModeSegments())
@@ -2927,11 +3041,15 @@ public partial class MainWindow : Window
                 if (string.Equals(toggle.Tag as string, ModeTagAuto, StringComparison.Ordinal))
                 {
                     toggle.IsChecked = IsAutoSegmentLit;
-                    // 断开时 AUTO 仍回显全局开关（勾选），但置灰并写明“连接后生效”，不再像设备正在智能运行
+                    // 离线/暂停时 AUTO 按全局开关点亮（仍可点击修改），提示写明何时下发
                     SetSegmentToolTip(toggle, state is null
-                        ? (Smart.Enabled
-                            ? "全局智能已开启，连接设备后生效"
-                            : "智能调节已关闭；连接设备后可开启")
+                        ? _isPaused
+                            ? (Smart.Enabled
+                                ? "全局智能已开启，恢复推送后生效"
+                                : "智能调节已关闭；恢复推送后可开启")
+                            : (Smart.Enabled
+                                ? "全局智能已开启，连接设备后生效"
+                                : "智能调节已关闭；连接设备后可开启")
                         : takeover
                             ? "该时段的智能三态：继承/强制开/强制关；全局开关只编辑全局值"
                             : "智能调节开关，与智能调节页的开关是同一个");
@@ -2984,7 +3102,7 @@ public partial class MainWindow : Window
         ScheduleOccurrence? next = plan.GetNext(DateTime.Now, yieldedKeys: _scheduleYieldKeys);
         return next is null
             ? "交给时间表接管：当前没有启用的时段"
-            : $"交给时间表接管：下一时段 {ScheduleService.FormatRelative(next.Start, DateTime.Now)} 开始（{next.Entry.WindowText}）";
+            : $"交给时间表接管：下一时段 {ScheduleService.FormatRelative(next.Start, DateTime.Now)} 开始（{ScheduleService.FormatOccurrenceWindow(next.Start, next.End)}）";
     }
 
     /// <summary>模式行配色：常规蓝色系，时间表接管中整行换成橘色系。用面板级资源覆盖，样式不用改。</summary>
@@ -3082,6 +3200,22 @@ public partial class MainWindow : Window
         _isEnhanced &&
         _deviceState is not null;
 
+    /// <summary>此刻能否真的把基础命令发给设备：已连接且没有暂停推送（暂停时固件拒收 #MODE/#BASE）。</summary>
+    private bool CanSendBaseCommand() => CanChangeBase() && !_isPaused;
+
+    /// <summary>
+    /// 离线/暂停时把基础记为待应用（计划 1.6）：持久化到 config.json，重连/恢复推送后
+    /// 由 ReconcileComputerBaseAsync 按这条记录下发；界面保持选中并暗显。
+    /// </summary>
+    private void RecordPendingBase(ComputerBase record, string description, string source)
+    {
+        SetComputerBase(record);
+        AppendLog(
+            LogLevel.Info,
+            $"{source}：{description}已记为待应用，连接或恢复推送后下发（{record.Command}）");
+        ShowNotice("已记为待应用，连接或恢复推送后下发", ToastTone.Info, "pending-base", writeLog: false, source: "模式");
+    }
+
     /// <summary>电脑记忆中的时间表接管；设备上报的 sched 只用来核对，不单独作为“接管中”的依据。</summary>
     private bool IsScheduleTakeoverActive => _scheduleOccurrence is not null;
 
@@ -3124,10 +3258,10 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>点槽位段：只换基础（#MODE），智能开关不变。</summary>
+    /// <summary>点槽位段：只换基础（#MODE），智能开关不变。离线/暂停时记为待应用（计划 1.6）。</summary>
     private async Task<bool> SwitchToSlotAsync(int slotNumber, string source)
     {
-        if (!CanChangeBase() || BlockBaseChangeByTakeover())
+        if (_noiseCalibrationRunning || BlockBaseChangeByTakeover())
         {
             return false;
         }
@@ -3138,6 +3272,12 @@ public partial class MainWindow : Window
         }
 
         string name = _library.Slots[slotNumber - 1].Name;
+        if (!CanSendBaseCommand())
+        {
+            RecordPendingBase(ComputerBase.ForSlot(slotNumber), $"SLOT {slotNumber}/{_library.Slots.Count}（{name}）", source);
+            return true;
+        }
+
         bool ok = await SendControlCommandAsync("#MODE " + slotNumber.ToString(CultureInfo.InvariantCulture));
         if (ok)
         {
@@ -3155,26 +3295,34 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 点 MANUAL 段：发 #MODE M。设备从槽位进入手动时保持当前风速；智能开着时取该槽位曲线在当前温度下的值，
-    /// 保证输出不跳。从挡位进入只清掉挡位标记，风速不变。
+    /// 保证输出不跳。从挡位进入只清掉挡位标记，风速不变。离线/暂停时记为待应用（计划 1.6）。
     /// </summary>
     private async Task<bool> SwitchToManualAsync(string source)
     {
-        if (!CanChangeBase() || BlockBaseChangeByTakeover())
+        if (_noiseCalibrationRunning || BlockBaseChangeByTakeover())
         {
             return false;
+        }
+
+        // 固件 enterManual：从槽位/挡位进入时 manualDuty = 当时的实际输出；已是自由手动时保留原 manualDuty。
+        // 按这个值记录，重连时恢复的是点击时的风速，而不是 0 占位或智能的瞬时输出。
+        // 离线且没有设备状态时用“只切手动”（#MODE M），不要写死 0%。
+        ComputerBase record = _deviceState switch
+        {
+            { IsManual: true, GearNumber: 0 } current => ComputerBase.ForManual(current.ManualDuty),
+            { } current => ComputerBase.ForManual(current.Duty),
+            _ => ComputerBase.ForManualMode()
+        };
+
+        if (!CanSendBaseCommand())
+        {
+            RecordPendingBase(record, "基础切换 MANUAL", source);
+            return true;
         }
 
         bool ok = await SendControlCommandAsync("#MODE M");
         if (ok)
         {
-            // 固件 enterManual：从槽位/挡位进入时 manualDuty = 当时的实际输出；已是自由手动时保留原 manualDuty。
-            // 按这个值记录，重连时恢复的是点击时的风速，而不是 0 占位或智能的瞬时输出。
-            ComputerBase record = _deviceState switch
-            {
-                { IsManual: true, GearNumber: 0 } current => ComputerBase.ForManual(current.ManualDuty),
-                { } current => ComputerBase.ForManual(current.Duty),
-                _ => ComputerBase.ForManualMode()
-            };
             SetComputerBase(record);
         }
 
@@ -3182,12 +3330,22 @@ public partial class MainWindow : Window
         return ok;
     }
 
-    /// <summary>点挡位段或曲线页的“应用”：发 #BASE 序号 风速。智能开着也能用，输出仍由智能决定。</summary>
+    /// <summary>点挡位段或曲线页的“应用”：发 #BASE 序号 风速。智能开着也能用，输出仍由智能决定。
+    /// 离线/暂停时记为待应用（计划 1.6）。</summary>
     private async Task<bool> SwitchToGearAsync(GearProfile gear, string source)
     {
-        if (!CanChangeBase() || BlockBaseChangeByTakeover())
+        if (_noiseCalibrationRunning || BlockBaseChangeByTakeover())
         {
             return false;
+        }
+
+        if (!CanSendBaseCommand())
+        {
+            RecordPendingBase(
+                ComputerBase.ForGear(gear.No, gear.DutyPercent),
+                $"GEAR {gear.No}（{gear.Name} · {gear.DutyPercent}%）",
+                source);
+            return true;
         }
 
         string duty = gear.DutyPercent.ToString(CultureInfo.InvariantCulture);
@@ -3420,7 +3578,8 @@ public partial class MainWindow : Window
                     : $"{source}：全局智能已关闭，设备回到基础");
         }
 
-        bool connected = _serialClient.State == ConnectionState.Connected && _isEnhanced;
+        // 暂停推送时固件拒收 #SMART，等同离线：只改全局开关并保存，恢复推送/重连时由对账补 #SMART 1（计划 1.6）
+        bool connected = _serialClient.State == ConnectionState.Connected && _isEnhanced && !_isPaused;
         bool ok = true;
 
         if (takeover is { } occurrence)
@@ -3453,7 +3612,14 @@ public partial class MainWindow : Window
                 }
                 else if (globalChanged)
                 {
-                    ShowNotice(enabled ? "已开启全局智能，本时段继承生效" : "已关闭全局智能，本时段继承生效", ToastTone.Success, "smart-toggle", source: "智能调节");
+                    if (connected)
+                    {
+                        ShowNotice(enabled ? "已开启全局智能，本时段继承生效" : "已关闭全局智能，本时段继承生效", ToastTone.Success, "smart-toggle", source: "智能调节");
+                    }
+                    else
+                    {
+                        NotifySmartPending(source);
+                    }
                 }
             }
             else
@@ -3464,10 +3630,19 @@ public partial class MainWindow : Window
                     : occurrence.Entry.SmartMode == ScheduleSmartMode.ForceOn ? "强制开" : "强制关";
                 AppendLog(
                     LogLevel.Info,
-                    $"{source}：本时段智能为“{forcedText}”，全局智能开关已{(enabled ? "开启" : "关闭")}但被该时段覆盖，当前仍按强制值运行");
+                    connected
+                        ? $"{source}：本时段智能为“{forcedText}”，全局智能开关已{(enabled ? "开启" : "关闭")}但被该时段覆盖，当前仍按强制值运行"
+                        : $"{source}：本时段智能为“{forcedText}”，全局智能开关已{(enabled ? "开启" : "关闭")}，已记为待应用，连接或恢复推送后按该时段生效");
                 if (globalChanged)
                 {
-                    ShowNotice($"本时段{forcedText}，全局开关被覆盖", ToastTone.Info, "smart-forced", source: "智能调节");
+                    if (connected)
+                    {
+                        ShowNotice($"本时段{forcedText}，全局开关被覆盖", ToastTone.Info, "smart-forced", source: "智能调节");
+                    }
+                    else
+                    {
+                        NotifySmartPending(source);
+                    }
                 }
             }
         }
@@ -3503,7 +3678,14 @@ public partial class MainWindow : Window
 
             if (ok)
             {
-                ShowNotice(enabled ? "已开启智能调节" : "已关闭智能调节", ToastTone.Success, "smart-toggle", source: "智能调节");
+                if (connected)
+                {
+                    ShowNotice(enabled ? "已开启智能调节" : "已关闭智能调节", ToastTone.Success, "smart-toggle", source: "智能调节");
+                }
+                else
+                {
+                    NotifySmartPending(source);
+                }
             }
             else
             {
@@ -3521,6 +3703,18 @@ public partial class MainWindow : Window
         UpdateCurveRow();
         UpdateSmartUi();
         RefreshTray();
+    }
+
+    /// <summary>
+    /// 离线/暂停下改智能开关只写电脑记忆：与 SLOT/MANUAL/GEAR 的待应用语义一致（计划 1.6），
+    /// 真正下发由重连 / ReconcileAfterReconnectAsync 的 #SMART 1 负责。
+    /// </summary>
+    private void NotifySmartPending(string source)
+    {
+        AppendLog(
+            LogLevel.Info,
+            $"{source}：全局智能开关已记为待应用（{(Smart.Enabled ? "开" : "关")}），连接或恢复推送后按电脑状态下发");
+        ShowNotice("已记为待应用，连接或恢复推送后下发", ToastTone.Info, "pending-smart", writeLog: false, source: "智能调节");
     }
 
     /// <summary>
@@ -8816,6 +9010,7 @@ public partial class MainWindow : Window
             ScheduleNextText.Text =
                 $"下一条生效{(master ? string.Empty : "（不执行）")}：" +
                 $"{ScheduleService.FormatRelative(next.Start, now)} · {next.Entry.DaysText} · " +
+                $"{ScheduleService.FormatOccurrenceWindow(next.Start, next.End)} · " +
                 $"{ScheduleTarget.Describe(next.Entry.Target, _library)}";
         }
 
@@ -9380,6 +9575,9 @@ public partial class MainWindow : Window
         {
             return;
         }
+
+        // 用户动过滑杆：冻结态下优先显示这个值，而不是快照 / “--”
+        _presetDutyUserEdit = true;
 
         // 预设读数跟着滑杆走，别等下一帧设备状态
         int presetDuty = (int)Math.Round(e.NewValue);

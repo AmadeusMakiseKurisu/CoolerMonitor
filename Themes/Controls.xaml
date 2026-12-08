@@ -347,32 +347,24 @@
         </Setter>
     </Style>
 
-    <!-- 预设风速滑杆：模板与 FluentSliderStyle 相同，只是已填充部分换成流动渐变。
+    <!-- 预设风速滑杆（计划 1.4）：轨道与填充从模板里移走，改成 Track 之后的全宽覆盖层。
+         覆盖层自己画 4px 轨道、整条流动渐变、滑块取色；IsHitTestVisible=False 让点击穿透到 Track / Thumb。
          只给主面板的 BaseDutySlider 用；离线风速 / 智能目标滑杆仍用静态填充的 FluentSliderStyle。 -->
     <Style x:Key="FlowingSliderStyle" TargetType="Slider" BasedOn="{StaticResource FluentSliderStyle}">
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Slider">
                     <Grid>
-                        <Border Height="4"
-                                CornerRadius="2"
-                                Background="{DynamicResource TrackBackgroundBrush}"
-                                VerticalAlignment="Center" />
                         <Track x:Name="PART_Track"
                                Orientation="Horizontal"
                                VerticalAlignment="Center"
                                Height="20">
                             <Track.DecreaseRepeatButton>
-                                <RepeatButton x:Name="DecreaseButton"
-                                              Command="Slider.DecreaseLarge"
-                                              Focusable="False"
-                                              Background="{DynamicResource AccentBrush}">
+                                <!-- 填充改由覆盖层绘制，这里只保留 Slider.DecreaseLarge 的点击区 -->
+                                <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
                                     <RepeatButton.Template>
                                         <ControlTemplate TargetType="RepeatButton">
-                                            <!-- 已填充部分：主题色邻近色的流动渐变 -->
-                                            <controls:FlowingGradientFill Height="4"
-                                                                          VerticalAlignment="Center"
-                                                                          AccentBrush="{TemplateBinding Background}" />
+                                            <Border Height="4" Background="Transparent" VerticalAlignment="Center" />
                                         </ControlTemplate>
                                     </RepeatButton.Template>
                                 </RepeatButton>
@@ -387,30 +379,26 @@
                                 </RepeatButton>
                             </Track.IncreaseRepeatButton>
                             <Track.Thumb>
-                                <Thumb x:Name="ThumbElement"
-                                       Width="14" Height="14"
-                                       Background="{DynamicResource AccentBrush}">
+                                <!-- 圆点由覆盖层按流动色绘制，这里只保留 14px 的拖动热区 -->
+                                <Thumb x:Name="ThumbElement" Width="14" Height="14">
                                     <Thumb.Template>
                                         <ControlTemplate TargetType="Thumb">
-                                            <Ellipse Fill="{TemplateBinding Background}"
-                                                     Stroke="{DynamicResource CardBackgroundBrush}"
-                                                     StrokeThickness="2" />
+                                            <Ellipse Fill="Transparent" Stroke="Transparent" StrokeThickness="0" />
                                         </ControlTemplate>
                                     </Thumb.Template>
                                 </Thumb>
                             </Track.Thumb>
                         </Track>
+                        <controls:FlowingGradientFill
+                            IsHitTestVisible="False"
+                            Value="{TemplateBinding Value}"
+                            Minimum="{TemplateBinding Minimum}"
+                            Maximum="{TemplateBinding Maximum}"
+                            ShowLines="False"
+                            FillOpacity="1" />
                     </Grid>
                     <ControlTemplate.Triggers>
-                        <!-- 悬停 / 拖动时使用强调色 hover / pressed 两态 -->
-                        <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="DecreaseButton" Property="Background" Value="{DynamicResource AccentHoverBrush}" />
-                            <Setter TargetName="ThumbElement" Property="Background" Value="{DynamicResource AccentHoverBrush}" />
-                        </Trigger>
-                        <Trigger SourceName="ThumbElement" Property="IsDragging" Value="True">
-                            <Setter TargetName="DecreaseButton" Property="Background" Value="{DynamicResource AccentPressedBrush}" />
-                            <Setter TargetName="ThumbElement" Property="Background" Value="{DynamicResource AccentPressedBrush}" />
-                        </Trigger>
+                        <!-- 填充色不再来自 AccentBrush，hover / pressed 不再提亮；只保留禁用时的整体透明度 -->
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.4" />
                         </Trigger>

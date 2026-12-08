@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -134,8 +135,11 @@ public sealed class TrayIconService : IDisposable
     }
 
     /// <summary>
-    /// 刷新托盘悬停文字和图标。modeName 是与 OLED 一致的紧凑写法（2/3 BALANCED+、SCHED+、GEAR、MANUAL），
-    /// 由主窗口的“基础 + 附加”共用拼法给出；悬停文字总长不超过 63 字符。
+    /// 刷新托盘悬停文字和图标（计划 1.7）。modeName 是与 OLED 一致的紧凑写法
+    /// （2/3 BALANCED+、SCHED+、GEAR、MANUAL），由主窗口的“基础 + 附加”共用拼法给出；悬停文字总长不超过 63 字符。
+    /// 图标三态：未连接/断开/从未连接 = 默认图标（无绿点）；已连接但暂停推送 / 握手未出首帧 / 关闭数字 =
+    /// 默认图标 + 绿点；已连接且推送中 = 风速百分比 + 按百分比取色 + 绿点。
+    /// showPercentBadge 对应设置项 ShowTempInTray（键名保留，语义改为“是否画百分比数字”）。
     /// </summary>
     public void UpdateState(
         float? cpuTemp,
@@ -146,7 +150,7 @@ public sealed class TrayIconService : IDisposable
         string? portName,
         string? modeName,
         bool isPaused,
-        bool showTempBadge)
+        bool showPercentBadge)
     {
         if (_disposed)
         {
@@ -212,53 +216,110 @@ public sealed class TrayIconService : IDisposable
 
         _pauseMenuItem.Text = isPaused ? "恢复温度推送" : "暂停温度推送";
 
-        if (!showTempBadge)
+        // 三态图标（计划 1.7）：数字改为风扇风速百分比，与主页“实际 xx%”同源（_actualDutyCycle）
+        bool online = connState == ConnectionState.Connected;
+
+        // 未连接 / 断开 / 从未连接（含 Connecting / Reconnecting）：默认应用图标，不置灰、无绿点
+        if (!online)
         {
-            if (_lastBadgeKey != "DEFAULT")
-            {
-                ApplyTrayIcon(_defaultIcon);
-                _dynamicIcon?.Dispose();
-                _dynamicIcon = null;
-                _lastBadgeKey = "DEFAULT";
-            }
+            ApplyDefaultIcon(noDot: true);
             return;
         }
 
-        float? maxTemp = (cpuTemp, gpuTemp) switch
+        // 已连接但暂停推送 / 握手未出首帧 / 设置里关掉数字：默认图标 + 绿点
+        if (isPaused || !showPercentBadge || dutyCycle is not int duty)
         {
-            (not null, not null) => MathF.Max(cpuTemp.Value, gpuTemp.Value),
-            (not null, null) => cpuTemp.Value,
-            (null, not null) => gpuTemp.Value,
-            _ => null
-        };
+            ApplyDefaultIcon(noDot: false);
+            return;
+        }
 
-        string badgeText = maxTemp.HasValue
-            ? Math.Clamp((int)MathF.Round(maxTemp.Value), 0, 99).ToString()
-            : "--";
+        int percent = Math.Clamp(duty, 0, 100);
 
-        (Color topColor, Color bottomColor) = isPaused
-            ? (Color.FromArgb(148, 163, 184), Color.FromArgb(71, 85, 105))
-            : maxTemp switch
-            {
-                null => (Color.FromArgb(100, 116, 139), Color.FromArgb(51, 65, 85)),
-                >= 75f => (Color.FromArgb(251, 113, 133), Color.FromArgb(225, 29, 72)),
-                >= 58f => (Color.FromArgb(251, 191, 36), Color.FromArgb(217, 119, 6)),
-                _ => (Color.FromArgb(34, 211, 238), Color.FromArgb(29, 78, 216))
-            };
+        // ≥80% 红、≥50% 琥珀、其余青
+        (Color topColor, Color bottomColor) = percent >= 80
+            ? (Color.FromArgb(251, 113, 133), Color.FromArgb(225, 29, 72))
+            : percent >= 50
+                ? (Color.FromArgb(251, 191, 36), Color.FromArgb(217, 119, 6))
+                : (Color.FromArgb(34, 211, 238), Color.FromArgb(29, 78, 216));
 
-        bool isOnline = connState == ConnectionState.Connected;
-        string key = $"{badgeText}_{topColor.ToArgb()}_{bottomColor.ToArgb()}_{isOnline}";
+        string key = $"PCT_{percent}_{topColor.ToArgb()}_{bottomColor.ToArgb()}_dot";
         if (key == _lastBadgeKey)
         {
             return;
         }
 
-        Icon newIcon = RenderTemperatureBadgeIcon(badgeText, topColor, bottomColor, isOnline);
+        Icon newIcon = RenderPercentBadgeIcon(
+            percent.ToString(CultureInfo.InvariantCulture),
+            topColor,
+            bottomColor);
         Icon? oldDynamic = _dynamicIcon;
         _dynamicIcon = newIcon;
         ApplyTrayIcon(newIcon);
         oldDynamic?.Dispose();
         _lastBadgeKey = key;
+    }
+
+    /// <summary>
+    /// 默认图标的两种变体：未连接用原图标；已连接（暂停 / 无数字）在右上角叠加绿点。
+    /// default+dot 也走 _dynamicIcon 的 Apply / Dispose 路径，关闭或换图标时统一释放 HICON，不泄漏。
+    /// </summary>
+    private void ApplyDefaultIcon(bool noDot)
+    {
+        string key = noDot ? "DEFAULT" : "DEFAULT+DOT";
+        if (key == _lastBadgeKey)
+        {
+            return;
+        }
+
+        Icon icon;
+        Icon? oldDynamic = _dynamicIcon;
+        if (noDot)
+        {
+            icon = _defaultIcon;
+            _dynamicIcon = null;
+        }
+        else
+        {
+            icon = RenderDefaultWithDotIcon();
+            _dynamicIcon = icon;
+        }
+
+        // 先换图标再释放旧的动态图标，避免 NotifyIcon 还指向已销毁的 HICON
+        ApplyTrayIcon(icon);
+        oldDynamic?.Dispose();
+        _lastBadgeKey = key;
+    }
+
+    /// <summary>默认应用图标铺满 32×32，右上角加连接绿点（已连接但暂停 / 无数字时用）。</summary>
+    private Icon RenderDefaultWithDotIcon()
+    {
+        using var bmp = new Bitmap(32, 32);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.HighQuality;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.Clear(Color.Transparent);
+
+        using (Bitmap source = _defaultIcon.ToBitmap())
+        {
+            g.DrawImage(source, new Rectangle(0, 0, 32, 32));
+        }
+
+        using (var dotBrush = new SolidBrush(Color.FromArgb(52, 211, 153)))
+        {
+            g.FillEllipse(dotBrush, 23f, 3.5f, 5.5f, 5.5f);
+        }
+
+        IntPtr hIcon = bmp.GetHicon();
+        try
+        {
+            using Icon temp = Icon.FromHandle(hIcon);
+            return (Icon)temp.Clone();
+        }
+        finally
+        {
+            // 立即释放非托管 HICON，杜绝 GDI 句柄泄漏
+            DestroyIcon(hIcon);
+        }
     }
 
     /// <summary>闪动用的图标：与正常图标同形状，换成正红底色，看一眼就知道要点开。</summary>
@@ -309,7 +370,8 @@ public sealed class TrayIconService : IDisposable
         }
     }
 
-    private static Icon RenderTemperatureBadgeIcon(string text, Color topColor, Color bottomColor, bool isOnline)
+    /// <summary>风速百分比角标：与默认图标同形状的圆角方底 + 对角渐变 + 右上角绿点 + 白色百分比数字。</summary>
+    private static Icon RenderPercentBadgeIcon(string text, Color topColor, Color bottomColor)
     {
         using var bmp = new Bitmap(32, 32);
         using var g = Graphics.FromImage(bmp);
@@ -336,14 +398,13 @@ public sealed class TrayIconService : IDisposable
             g.DrawPath(rimPen, path);
         }
 
-        // 右上角连接状态绿点
-        if (isOnline)
+        // 右上角连接状态绿点（数字角标只在“已连接且推送中”出现，所以恒有绿点）
+        using (var dotBrush = new SolidBrush(Color.FromArgb(52, 211, 153)))
         {
-            using var dotBrush = new SolidBrush(Color.FromArgb(52, 211, 153));
             g.FillEllipse(dotBrush, 23f, 3.5f, 5.5f, 5.5f);
         }
 
-        // 清晰居中的白色温度数字
+        // 清晰居中的白色百分比数字
         float fontSize = text.Length >= 3 ? 11.5f : 15.5f;
         using var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
         using var textBrush = new SolidBrush(Color.White);

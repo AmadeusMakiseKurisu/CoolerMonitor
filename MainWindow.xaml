@@ -2815,7 +2815,8 @@
                                             <CheckBox x:Name="TrayTempIconCheckBox"
                                                       Grid.Row="2" Grid.Column="1"
                                                       Style="{StaticResource FluentToggleStyle}"
-                                                      Content="托盘显示实时温度"
+                                                      Content="托盘显示实时风速"
+                                                      ToolTip="开启时已连接且推送中会在托盘图标里画风速百分比（≥80% 红、≥50% 琥珀、其余青）；&#x0a;关闭或未连接/暂停时显示默认图标（已连接未画数字时带绿点）。键名 ShowTempInTray 保持不变。"
                                                       Checked="OptionToggle_Changed"
                                                       Unchecked="OptionToggle_Changed" />
 

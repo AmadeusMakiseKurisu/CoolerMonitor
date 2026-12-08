@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Windows;
 using System.Windows.Media;
 
@@ -7,10 +6,13 @@ namespace CoolerMonitor.Controls;
 /// <summary>
 /// 流动渐变的全局开关：由设置页的「风速条动效」统一控制，
 /// 最小化 / 收托盘由各部件自行按窗口状态挂起，不需要额外调整这里。
+/// <see cref="IsDimmed"/> 是离线 / 暂停时的“冻结 + 降饱和”总标记（计划 1.5）：
+/// 置真后两条风速条都停止动效并按 S×0.12、L×0.70 取色。
 /// </summary>
 public static class FlowingGradientAnimation
 {
     private static bool _isEnabled = true;
+    private static bool _isDimmed;
 
     /// <summary>true 时所有可见的流动填充持续流动；false 时全部停在静止渐变上。</summary>
     public static bool IsEnabled
@@ -28,184 +30,75 @@ public static class FlowingGradientAnimation
         }
     }
 
+    /// <summary>true 时两条风速条统一降饱和并停止动效（离线 / 暂停的冻结表现）。</summary>
+    public static bool IsDimmed
+    {
+        get => _isDimmed;
+        set
+        {
+            if (_isDimmed == value)
+            {
+                return;
+            }
+
+            _isDimmed = value;
+            IsDimmedChanged?.Invoke(null, EventArgs.Empty);
+        }
+    }
+
     public static event EventHandler? IsEnabledChanged;
+
+    public static event EventHandler? IsDimmedChanged;
 }
 
 /// <summary>
-/// 由主题强调色派生 5 个蓝系邻近色（色相左右各约 26°，饱和度/亮度轻微起伏），
-/// 组成一条可无缝循环的横向渐变。SmartSpeedBar 与预设风速滑杆（FlowingSliderStyle）的填充共用这套配色。
-/// </summary>
-internal static class FlowingAccentPalette
-{
-    public const double FlowPeriodSeconds = 2.4;
-
-    private static readonly double[] HueOffsets = [-26, -13, 0, 13, 26];
-    private static readonly double[] SaturationScales = [1.05, 0.98, 1.0, 1.04, 1.02];
-    private static readonly double[] ValueScales = [0.95, 1.0, 1.03, 0.98, 1.0];
-
-    /// <summary>按主题色派生 5 个邻近色；首尾相接用于 Repeat 无缝循环。</summary>
-    public static Color[] Derive(Color baseColor)
-    {
-        var colors = new Color[HueOffsets.Length];
-        for (int i = 0; i < colors.Length; i++)
-        {
-            colors[i] = ShiftHsv(baseColor, HueOffsets[i], SaturationScales[i], ValueScales[i]);
-        }
-
-        return colors;
-    }
-
-    private static Color ShiftHsv(Color color, double hueDegrees, double saturationScale, double valueScale)
-    {
-        double r = color.R / 255.0;
-        double g = color.G / 255.0;
-        double b = color.B / 255.0;
-
-        double max = Math.Max(r, Math.Max(g, b));
-        double min = Math.Min(r, Math.Min(g, b));
-        double delta = max - min;
-
-        double hue;
-        if (delta < 1e-6)
-        {
-            hue = 0;
-        }
-        else if (max == r)
-        {
-            hue = 60 * (((g - b) / delta) % 6);
-        }
-        else if (max == g)
-        {
-            hue = 60 * ((b - r) / delta + 2);
-        }
-        else
-        {
-            hue = 60 * ((r - g) / delta + 4);
-        }
-
-        if (hue < 0)
-        {
-            hue += 360;
-        }
-
-        double saturation = max <= 0 ? 0 : delta / max;
-        double value = max;
-
-        hue = (hue + hueDegrees) % 360;
-        if (hue < 0)
-        {
-            hue += 360;
-        }
-
-        saturation = Math.Clamp(saturation * saturationScale, 0, 1);
-        value = Math.Clamp(value * valueScale, 0, 1);
-
-        double c = value * saturation;
-        double x = c * (1 - Math.Abs(hue / 60.0 % 2 - 1));
-        double m = value - c;
-        double r1;
-        double g1;
-        double b1;
-        switch ((int)Math.Floor(hue / 60.0) % 6)
-        {
-            case 0:
-                (r1, g1, b1) = (c, x, 0);
-                break;
-            case 1:
-                (r1, g1, b1) = (x, c, 0);
-                break;
-            case 2:
-                (r1, g1, b1) = (0, c, x);
-                break;
-            case 3:
-                (r1, g1, b1) = (0, x, c);
-                break;
-            case 4:
-                (r1, g1, b1) = (x, 0, c);
-                break;
-            default:
-                (r1, g1, b1) = (c, 0, x);
-                break;
-        }
-
-        return Color.FromRgb(
-            (byte)Math.Round(Math.Clamp(r1 + m, 0, 1) * 255),
-            (byte)Math.Round(Math.Clamp(g1 + m, 0, 1) * 255),
-            (byte)Math.Round(Math.Clamp(b1 + m, 0, 1) * 255));
-    }
-}
-
-/// <summary>
-/// 可复用的流动渐变画刷：画刷与色标只在首次使用时创建，之后每帧只更新平移偏移
-/// （主题色或宽度变化时才改色标 / 终点），动画期间不再新建托管对象，避免 GC 卡顿。
-/// </summary>
-internal sealed class FlowingAccentBrush
-{
-    private readonly LinearGradientBrush _brush;
-    private readonly TranslateTransform _shift = new();
-    private Color _accent;
-    private double _width;
-    private bool _stopsReady;
-
-    public FlowingAccentBrush()
-    {
-        _brush = new LinearGradientBrush
-        {
-            StartPoint = new Point(0, 0.5),
-            MappingMode = BrushMappingMode.Absolute,
-            SpreadMethod = GradientSpreadMethod.Repeat,
-            Transform = _shift
-        };
-    }
-
-    /// <summary>渲染用的画刷实例；保持未冻结，允许每帧改偏移。</summary>
-    public Brush Brush => _brush;
-
-    /// <summary>每帧调用：phase 为 0..1（可超出，内部回绕）的周期内相位，偏移让色标持续向右流动。</summary>
-    public void Update(Color accent, double width, double phase)
-    {
-        if (!_stopsReady || accent != _accent)
-        {
-            // 主题强调色变化（含首次使用）时才重建色标
-            _accent = accent;
-            _stopsReady = true;
-            ApplyStops();
-        }
-
-        if (Math.Abs(width - _width) >= 0.5)
-        {
-            // 终点 X 即渐变周期的像素长度，跟随实际宽度
-            _width = Math.Max(1.0, width);
-            _brush.EndPoint = new Point(_width, 0.5);
-        }
-
-        double wrapped = phase - Math.Floor(phase);
-        _shift.X = wrapped * _width;
-    }
-
-    private void ApplyStops()
-    {
-        _brush.GradientStops.Clear();
-        Color[] colors = FlowingAccentPalette.Derive(_accent);
-        for (int i = 0; i < colors.Length; i++)
-        {
-            _brush.GradientStops.Add(new GradientStop(colors[i], i / (double)colors.Length));
-        }
-
-        // 收尾回到首色，Repeat 循环处没有断色
-        _brush.GradientStops.Add(new GradientStop(colors[0], 1.0));
-    }
-}
-
-/// <summary>
-/// 滑杆已填充部分的流动渐变填充：铺满自身范围、高度通常为 4 像素的圆角条。
-/// 只在可见、窗口未最小化、动效开启且全局开关打开时订阅渲染事件，否则一帧都不订阅。
-/// 渲染用的画刷与色标只建一次，每帧只更新流动偏移，不新建托管对象。
+/// 整条风速条的覆盖层（计划 1.4 / 1.2）：预设风速滑杆的模板用 IsHitTestVisible=False 的全宽覆盖层
+/// 画出 4px 轨道、整条流动渐变填充、缠绕线与滑块，点击仍穿透到 Track / Thumb。
+/// 与智能条共用 <see cref="SpeedFlowPainter"/>，同一占空比下颜色完全一致。
+/// 只在可见、窗口未最小化、动效开启且未降饱和时订阅渲染事件，渲染资源全部复用。
 /// </summary>
 public sealed class FlowingGradientFill : FrameworkElement
 {
-    public static readonly DependencyProperty AccentBrushProperty = DependencyProperty.Register(
-        nameof(AccentBrush),
+    public static readonly DependencyProperty ValueProperty = DependencyProperty.Register(
+        nameof(Value),
+        typeof(double),
+        typeof(FlowingGradientFill),
+        new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty MinimumProperty = DependencyProperty.Register(
+        nameof(Minimum),
+        typeof(double),
+        typeof(FlowingGradientFill),
+        new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty MaximumProperty = DependencyProperty.Register(
+        nameof(Maximum),
+        typeof(double),
+        typeof(FlowingGradientFill),
+        new FrameworkPropertyMetadata(100.0, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty ShowLinesProperty = DependencyProperty.Register(
+        nameof(ShowLines),
+        typeof(bool),
+        typeof(FlowingGradientFill),
+        new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty FillOpacityProperty = DependencyProperty.Register(
+        nameof(FillOpacity),
+        typeof(double),
+        typeof(FlowingGradientFill),
+        new FrameworkPropertyMetadata(
+            SpeedFlowPalette.PresetFillOpacity,
+            FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty TrackBrushProperty = DependencyProperty.Register(
+        nameof(TrackBrush),
+        typeof(Brush),
+        typeof(FlowingGradientFill),
+        new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty ThumbStrokeBrushProperty = DependencyProperty.Register(
+        nameof(ThumbStrokeBrush),
         typeof(Brush),
         typeof(FlowingGradientFill),
         new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender));
@@ -216,27 +109,70 @@ public sealed class FlowingGradientFill : FrameworkElement
         typeof(FlowingGradientFill),
         new FrameworkPropertyMetadata(true, FrameworkPropertyMetadataOptions.AffectsRender, OnAnimationSettingChanged));
 
-    private static readonly Color FallbackAccent = Color.FromRgb(0x66, 0xCC, 0xFF);
+    private static readonly Brush FallbackTrackBrush = CreateFrozenBrush(0x27, 0x31, 0x45);
+    private static readonly Brush FallbackThumbStrokeBrush = CreateFrozenBrush(0x1B, 0x21, 0x2E);
 
-    private readonly Stopwatch _clock = new();
-    private readonly FlowingAccentBrush _fillBrush = new();
+    private readonly SpeedFlowPainter _painter = new();
     private Window? _window;
     private bool _isAnimating;
+    private double _lastNowSeconds;      // 停动效时沿用上一帧相位，冻结瞬间颜色不跳
 
     public FlowingGradientFill()
     {
-        SetResourceReference(AccentBrushProperty, "AccentBrush");
+        SetResourceReference(TrackBrushProperty, "TrackBackgroundBrush");
+        SetResourceReference(ThumbStrokeBrushProperty, "CardBackgroundBrush");
 
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
         IsVisibleChanged += (_, _) => UpdateAnimationSubscription();
     }
 
-    /// <summary>配色来源，通常由模板绑定到滑杆填充的 Background（主题强调色）。</summary>
-    public Brush? AccentBrush
+    /// <summary>滑杆当前值（模板绑定 Slider.Value）。</summary>
+    public double Value
     {
-        get => (Brush?)GetValue(AccentBrushProperty);
-        set => SetValue(AccentBrushProperty, value);
+        get => (double)GetValue(ValueProperty);
+        set => SetValue(ValueProperty, value);
+    }
+
+    /// <summary>滑杆最小值，用来换算填充比例。</summary>
+    public double Minimum
+    {
+        get => (double)GetValue(MinimumProperty);
+        set => SetValue(MinimumProperty, value);
+    }
+
+    /// <summary>滑杆最大值，用来换算填充比例。</summary>
+    public double Maximum
+    {
+        get => (double)GetValue(MaximumProperty);
+        set => SetValue(MaximumProperty, value);
+    }
+
+    /// <summary>是否画 3 条绕行线；预设风速条固定为 false，只保留整条渐变与滑块取色。</summary>
+    public bool ShowLines
+    {
+        get => (bool)GetValue(ShowLinesProperty);
+        set => SetValue(ShowLinesProperty, value);
+    }
+
+    /// <summary>填充不透明度：预设条 1.0，智能条由 SmartSpeedBar 自己传 0.6。</summary>
+    public double FillOpacity
+    {
+        get => (double)GetValue(FillOpacityProperty);
+        set => SetValue(FillOpacityProperty, value);
+    }
+
+    public Brush? TrackBrush
+    {
+        get => (Brush?)GetValue(TrackBrushProperty);
+        set => SetValue(TrackBrushProperty, value);
+    }
+
+    /// <summary>滑块描边用的卡片底色，与滑杆模板里的圆点描边一致。</summary>
+    public Brush? ThumbStrokeBrush
+    {
+        get => (Brush?)GetValue(ThumbStrokeBrushProperty);
+        set => SetValue(ThumbStrokeBrushProperty, value);
     }
 
     /// <summary>单实例动效开关，默认开启；整体开关见 FlowingGradientAnimation.IsEnabled。</summary>
@@ -257,15 +193,25 @@ public sealed class FlowingGradientFill : FrameworkElement
             return;
         }
 
-        Color accent = AccentBrush is SolidColorBrush solid ? solid.Color : FallbackAccent;
-        double phase = _isAnimating
-            ? _clock.Elapsed.TotalSeconds % FlowingAccentPalette.FlowPeriodSeconds / FlowingAccentPalette.FlowPeriodSeconds
+        double range = Maximum - Minimum;
+        double percent = range > 0
+            ? Math.Clamp((Value - Minimum) / range, 0.0, 1.0) * 100.0
             : 0.0;
 
-        // 画刷与色标已复用，这里只更新流动偏移（必要时改终点 / 色标）
-        _fillBrush.Update(accent, width, phase);
-        double radius = Math.Min(2.0, height / 2);
-        dc.DrawRoundedRectangle(_fillBrush.Brush, null, new Rect(0, 0, width, height), radius, radius);
+        // 画序：后段 run → 轨道 → 填充 → 前段 run → 滑块
+        // 相位用共享时钟：与智能条在同一占空比下取到完全相同的流动色
+        _painter.Paint(
+            dc,
+            width,
+            height,
+            percent,
+            _isAnimating ? SpeedFlowPalette.NowSeconds : _lastNowSeconds,
+            FlowingGradientAnimation.IsDimmed,
+            ShowLines && _isAnimating,
+            1.0,
+            FillOpacity,
+            TrackBrush ?? FallbackTrackBrush,
+            ThumbStrokeBrush ?? FallbackThumbStrokeBrush);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -284,12 +230,15 @@ public sealed class FlowingGradientFill : FrameworkElement
 
         FlowingGradientAnimation.IsEnabledChanged -= OnGlobalAnimationChanged;
         FlowingGradientAnimation.IsEnabledChanged += OnGlobalAnimationChanged;
+        FlowingGradientAnimation.IsDimmedChanged -= OnDimChanged;
+        FlowingGradientAnimation.IsDimmedChanged += OnDimChanged;
         UpdateAnimationSubscription();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         FlowingGradientAnimation.IsEnabledChanged -= OnGlobalAnimationChanged;
+        FlowingGradientAnimation.IsDimmedChanged -= OnDimChanged;
         DetachWindow();
         UpdateAnimationSubscription();
     }
@@ -311,7 +260,7 @@ public sealed class FlowingGradientFill : FrameworkElement
         UpdateAnimationSubscription();
     }
 
-    private void OnWindowVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
+    private void OnWindowVisibilityChanged(object? sender, DependencyPropertyChangedEventArgs e)
     {
         UpdateAnimationSubscription();
     }
@@ -319,6 +268,13 @@ public sealed class FlowingGradientFill : FrameworkElement
     private void OnGlobalAnimationChanged(object? sender, EventArgs e)
     {
         UpdateAnimationSubscription();
+    }
+
+    private void OnDimChanged(object? sender, EventArgs e)
+    {
+        // 降饱和会换一套色标，即使订阅状态没变也要重绘一帧
+        UpdateAnimationSubscription();
+        InvalidateVisual();
     }
 
     private static void OnAnimationSettingChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -331,7 +287,7 @@ public sealed class FlowingGradientFill : FrameworkElement
         Window? owner = _window ?? Window.GetWindow(this);
         bool windowReady = owner is null || (owner.IsVisible && owner.WindowState != WindowState.Minimized);
         bool shouldAnimate = IsLoaded && IsVisible && IsAnimationEnabled
-            && FlowingGradientAnimation.IsEnabled && windowReady;
+            && FlowingGradientAnimation.IsEnabled && !FlowingGradientAnimation.IsDimmed && windowReady;
 
         if (shouldAnimate == _isAnimating)
         {
@@ -341,19 +297,26 @@ public sealed class FlowingGradientFill : FrameworkElement
         _isAnimating = shouldAnimate;
         if (shouldAnimate)
         {
-            _clock.Restart();
+            // 相位直接接共享时钟；停止时保留 _lastNowSeconds，所以重新开始不会从 0 跳相位
             CompositionTarget.Rendering += OnCompositionRendering;
         }
         else
         {
             CompositionTarget.Rendering -= OnCompositionRendering;
-            _clock.Stop();
             InvalidateVisual();
         }
     }
 
     private void OnCompositionRendering(object? sender, EventArgs e)
     {
+        _lastNowSeconds = SpeedFlowPalette.NowSeconds;
         InvalidateVisual();
+    }
+
+    private static Brush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
     }
 }

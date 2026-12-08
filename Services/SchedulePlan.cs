@@ -311,6 +311,8 @@ public sealed class SchedulePlanResult
     /// <summary>
     /// 当前接管的时段：最终计划此刻的 owner（不是“最近开始”，也不 fall through 到被覆盖的条目）。
     /// 返回的 Start/End 用该条目自己的原始窗口（跨午夜时 Start 可能在前一天）。
+    /// 注意：这里和 <see cref="GetCoveringOccurrences"/> 的 End 是原始窗口结束；
+    /// <see cref="GetNext"/> 的 End 是覆盖后的生效段结束，两者不可互换。
     /// owner 已让出时返回 null（本窗口整段不接管）；总开关关闭时返回 null。
     /// </summary>
     public ScheduleOccurrence? GetActive(DateTime now, ISet<string>? yieldedKeys = null)
@@ -332,6 +334,8 @@ public sealed class SchedulePlanResult
     /// 覆盖的条目只有等覆盖结束后才真正生效，它的原始窗口起点可能早于 now。
     /// 被完全覆盖的条目不拥有任何分钟，不会出现在 Runs 里；被让出的窗口按
     /// “条目 Id + 原始窗口开始”整体跳过（同一窗口只让出一次，下一窗口照常）。
+    /// 返回的 Start 是真实接管时刻（run 起点），End 是覆盖后的生效段结束
+    /// （candidate + 该 run 的长度），不是条目原始窗口的结束。
     /// 总开关关闭时返回 null。
     /// </summary>
     public ScheduleOccurrence? GetNext(
@@ -380,7 +384,7 @@ public sealed class SchedulePlanResult
             for (int repeat = 0; repeat < 2 && candidate <= limit; repeat++)
             {
                 ScheduleEntry entry = run.Entry;
-                if (!entry.TryGetActiveWindow(candidate, out DateTime windowStart, out DateTime windowEnd))
+                if (!entry.TryGetActiveWindow(candidate, out DateTime windowStart, out _))
                 {
                     break;
                 }
@@ -394,7 +398,9 @@ public sealed class SchedulePlanResult
 
                 if (best is null || candidate < best.Start)
                 {
-                    best = new ScheduleOccurrence(entry, candidate, windowEnd);
+                    // End 用覆盖后的生效段结束（该 run 的长度），不是条目原始窗口结束；
+                    // 界面因此显示“12:00–13:00”而不是“11:00–13:00”。
+                    best = new ScheduleOccurrence(entry, candidate, candidate.AddMinutes(run.LengthMinutes));
                 }
 
                 break;
