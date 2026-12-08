@@ -6446,7 +6446,6 @@ public partial class MainWindow : Window
         }
 
         SmartControlSettings config = Smart;
-        bool previousLoading = _smartUiLoading;
         _smartUiLoading = true;
         try
         {
@@ -6467,7 +6466,9 @@ public partial class MainWindow : Window
         }
         finally
         {
-            _smartUiLoading = previousLoading;
+            // 装载结束必须解除守卫：字段初始值就是 true，只在装载期间置真。
+            // 恢复成 previousLoading 会让它永远是 true，智能页所有控件事件被静默丢弃。
+            _smartUiLoading = false;
         }
     }
 
@@ -8690,8 +8691,10 @@ public partial class MainWindow : Window
 
     private string BuildSlotsCommand()
     {
-        var sb = new StringBuilder("#SLOTS ");
-        sb.Append(_library.Slots.Count.ToString(CultureInfo.InvariantCulture));
+        // 先按实际能下发的槽位组条目，再写条数：缺曲线的槽位会被跳过，
+        // 如果先用 _library.Slots.Count 写死条数，设备解析到的条数和声明值不一致，
+        // 后面所有槽位序号都会错位（槽位身份按名字找回，但 #MODE 是按下标）。
+        var entries = new List<string>(_library.Slots.Count);
         foreach (SlotAssignment slot in _library.Slots)
         {
             CurveProfile? profile = _library.GetProfile(slot.ProfileId);
@@ -8700,10 +8703,14 @@ public partial class MainWindow : Window
                 continue;
             }
 
-            sb.Append('|');
-            sb.Append(slot.Name);
-            sb.Append(';');
-            sb.Append(FanCurve.ToProtocol(profile.Points));
+            entries.Add($"|{slot.Name};{FanCurve.ToProtocol(profile.Points)}");
+        }
+
+        var sb = new StringBuilder("#SLOTS ");
+        sb.Append(entries.Count.ToString(CultureInfo.InvariantCulture));
+        foreach (string entry in entries)
+        {
+            sb.Append(entry);
         }
 
         return sb.ToString();
