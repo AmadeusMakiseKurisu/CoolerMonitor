@@ -8,8 +8,24 @@ ESP32 Arduino 固件（Phase 1）：5 点曲线、动态槽位、手动挡位、
 ../README.md
 ```
 
-当前版本：`v3.3.2`（固件行为 v3.3.2 / 协议 v4），分支 `main`；需要搭配电脑端 v3.3.2。
-`v3.1.0` / `v3.2.0` / `v3.3.0` / `v3.3.1` 已打标签；`v3.3.2` 标签在发布阶段创建。刷写会复位 ESP32。
+当前版本：`v3.3.3`（固件行为 v3.3.3 / 协议 v4），分支 `main`；需要搭配电脑端 v3.3.3。
+`v3.1.0` / `v3.2.0` / `v3.3.0` / `v3.3.1` / `v3.3.2` / `v3.3.3` 均已打标签。刷写会复位 ESP32。
+
+## v3.3.3 变更
+
+### 3 秒防抖窗口内重连：只复位传输层
+
+- `SerialBT.hasClient()` 出现上升沿（`rawClient && !lastRawClient`）且 `linkUp` 仍为真时，视为同一会话：`binaryMode=false`、`resetFrameParser()`、`rxLen=0`，其余会话状态（`cal`/`direct`/预览/`reqSeq`/离线保持）全部保留。
+- 原因：PC 重连后首帧是 ASCII `#HELLO`，`binaryMode` 若仍为 true 会被 `feedBinary()` 吞掉，PC 永远等不到 `#HELLO 4`。
+- 真正离线（满 3 秒）后的重新上线仍走 `beginPcSession()`，语义不变。
+
+### 20 秒心跳离线按「完全离线」显示
+
+- `migrateToOffline()` 在非暂停时置 `displayOfflineForceOn`，`updateDisplay()` 按 `displayOn || displayOfflineForceOn` 绘制，效果等同强制亮屏。
+- 不改 `displayOn`：`#STATE` 的 `oled` 位仍如实上报，电脑不会把这次点亮误存成用户的关屏偏好。清除时机：收到电脑任意一行（`markPcContact`）、`#OLED`、按键切屏、新会话、真正断链。
+- 蓝牙图标条件由 `pcLinked()` 改为 `pcOnlineForDisplay() || pcPaused`：20 秒心跳超时与 3 秒断链都不画，防抖窗口内按冻结快照不闪，明确暂停时保留。
+- 时钟仍只按 `pcOnlineForDisplay()` 画；Mode 行判定顺序不变。
+- 体积：app 1,148,864 B（87.6%），静态 RAM 42,156 B（12.9%）。
 
 ## v3.3.2 变更
 
@@ -101,7 +117,7 @@ ESP32 Arduino 固件（Phase 1）：5 点曲线、动态槽位、手动挡位、
 
 - 删除 `Frequency:` 行，布局：`Mode:` / 空行 / `Fan: … *` / `CPU: … GPU: …` / 空行 / `hi~`，左下角图标。
 - 左下角两个 9×9 槽位：蓝牙 x=0..8（实际 7×9 图居中，左右各 1px 空，y=54）和时间表时钟 x=9..17（y=54）。
-- 时钟三显一隐（只按电脑下发的 `sstate` 画，设备不推断）：`off` 不画、`idle` 轮廓、`active` 实心、`yielded` 轮廓+暂停条；离线/暂停不画（v3.3.2 起按 `pcOnlineForDisplay()` 绘制：3 秒防抖窗口内冻结在断开那一刻、不提前消失），预览保留。校准期间沿用 v3.3.1 的代码行为，仍按 `yielded`（轮廓+暂停条）画，与计划 20.9.3「校准隐藏时钟」不一致，待确认；v3.3.2 未改这个行为。
+- 时钟三显一隐（只按电脑下发的 `sstate` 画，设备不推断）：`off` 不画、`idle` 轮廓、`active` 实心、`yielded` 轮廓+暂停条；离线/暂停不画（v3.3.2 起按 `pcOnlineForDisplay()` 绘制：3 秒防抖窗口内冻结在断开那一刻、不提前消失），预览保留。校准期间按 `yielded`（轮廓+暂停条）画——这是当前实现，v3.3.3 已确认以此为准（不再按「校准隐藏时钟」）。
 - Mode 行在 SCHED 接管中显示实际目标：槽位 `2/3 BALANCED`、固定风速/挡位目标 `GEAR`；`+` 表示该时段 ssmart。非接管时 `+` 表示全局智能。
 - Mode 行判定顺序（v3.3.2）：链路不在 → `OFFLINE`；离线后被按键转过 → `MANUAL`；暂停推送 → `PAUSE`；20 秒无联系 → `OFFLINE`；校准 `CALIB`/`AMBIENT`；预览 `MANUAL`（带星标）；SCHED 目标；其余基础。
 - 蓝牙图标在 `pcLinked()` 时绘制：满 3 秒判离线时与 OFFLINE、时钟一起消失，防抖窗口内不闪。
@@ -168,4 +184,4 @@ CoolerMonitorFirmware/CoolerMonitorFirmware.ino
 
 PC 运行走蓝牙 COM7；刷写会复位 ESP32，PC 端会自动重连，重连前风扇可能短暂落到离线风速 30%。
 
-编译产物核对：app 区上限 1,310,720 B（1.25 MB），v3.3.2 本地编译得到的 `CoolerMonitorFirmware.ino.bin` 为 1,148,688 B（87.6%；同一源码换一个 build 目录会因对齐有十几字节浮动）。Arduino 编译输出里的 `Sketch uses 1,142,117 bytes` 是代码段统计值，不是 app0 镜像大小；体积核对与刷写都以 build 目录的 .bin 为准。
+编译产物核对：app 区上限 1,310,720 B（1.25 MB），v3.3.3 本地编译得到的 `CoolerMonitorFirmware.ino.bin` 为 1,148,864 B（87.6%；同一源码换一个 build 目录会因对齐有十几字节浮动）。Arduino 编译输出里的 `Sketch uses` 行是代码段统计值，不是 app0 镜像大小；体积核对与刷写都以 build 目录的 .bin 为准。
