@@ -1,5 +1,6 @@
-// CoolerMonitor 固件 v3.2.0（协议 v3）：上电/断联的 OFFLINE 与 MANUAL、温度 --、
-// 智能期间按风速键的预设显示。协议帧和 #STATE 字段不变。
+// CoolerMonitor 固件 v3.3.0（协议 v4）：按键重映射（风速± / 时间表 / 智能 / 模式）、
+// 手动预览（5 秒回退/提交，预览期间不改输出）、设备请求（kact/kseq）、#OLED 开关、
+// 时间表时钟图标。NVS cfg 结构、魔数、版本与二进制帧格式（FRAME_VER=1）都不变。
 #include <Arduino.h>
 #include <BluetoothSerial.h>
 #include <Adafruit_GFX.h>
@@ -28,14 +29,22 @@ Preferences prefs;
 // ===== 协议常量 =====
 const int MAX_SLOTS = 8;
 const int POINTS = 5;
+const int PROTO_VERSION = 4;  // #HELLO 4；二进制帧 FRAME_VER 仍为 1
 const unsigned long DEBOUNCE_MS = 50;
 const unsigned long LONGPRESS_MS = 500;
 const unsigned long OFFLINE_MS = 20000;
 const unsigned long SAVE_DELAY_MS = 3000;
 const unsigned long DISPLAY_INTERVAL_MS = 150;
+const unsigned long PREVIEW_TIMEOUT_MS = 5000;  // 手动预览：5 秒无操作回退/提交
+const uint8_t PREVIEW_STEP = 5;                 // 预览中 +/− 的步长
+// 设备按键请求只在 2 秒窗口内出现在 #STATE（每 250 ms 重发一次），电脑按 kseq 去重。
+const unsigned long REQ_WINDOW_MS = 2000;
+const unsigned long REQ_RESEND_MS = 250;
+// 风速长按关闭智能后，#DUTY 仍按直控处理的最长时间（电脑回 #SMART 后立即结束）。
+const unsigned long SMART_OFF_GUARD_MS = 3000;
 const int FREQ_MIN = 400;
 const int FREQ_MAX = 40000;
-const int FREQ_DEFAULT = 15000;
+const int FREQ_DEFAULT = 25000;
 // BFB1012SHA01: 75 mm 4-wire PWM blower, ~3900 RPM at 100% (retail spec).
 // No tach wire is connected, so RPM is a linear estimate (PC uses the same constant).
 const int FAN_MAX_RPM = 3900;
@@ -103,10 +112,39 @@ bool offlineManual = false;
 bool cpuValid = false;
 bool gpuValid = false;
 
-// 智能期间按风速键的预设显示：预设风速与 3 秒固定显示的截止。
-// 显示期间 Fan 行最右侧的星形标记闪烁；满 3 秒直接回到实时实际值，不再预设/实际交替。
-uint8_t presetDuty = 0;
-unsigned long presetShowUntil = 0;
+// ===== 手动预览（v3.3）=====
+// 第一次风速短按只进入预览：暂存手动值、Mode 显示 MANUAL、Fan 行星标闪烁，
+// 但基础、cfg.manualDuty 和 PWM 输出都不变。预览中 +/− 只改 previewDuty；
+// 5 秒内无修改就取消回原模式，有修改就提交为手动基础。校准中整段忽略。
+bool previewActive = false;
+bool previewDirty = false;
+uint8_t previewDuty = 0;
+unsigned long previewDeadline = 0;
+
+// ===== 时间表总开关/接管状态 =====
+// 由电脑通过 #SSTATE 下发：#STATE 原样回显 smaster/sstate，设备只按 sstate 画时钟，
+// 不自己推断总开关或让出（设备无法知道电脑的 ScheduleMasterEnabled 和让出键）。
+enum SchedStateCode : uint8_t {
+  SSTATE_OFF = 0,
+  SSTATE_IDLE = 1,
+  SSTATE_ACTIVE = 2,
+  SSTATE_YIELDED = 3
+};
+uint8_t schedMaster = 0;                    // 时间表总开关，电脑下发
+uint8_t schedState = SSTATE_OFF;            // off/idle/active/yielded，电脑下发
+
+// ===== 设备按键请求（协议 v4）=====
+// 设备只发请求、不先改电脑侧状态：kact=动作名，kseq=本次上电内单调递增的序号；
+// 请求在 REQ_WINDOW_MS 内出现在 #STATE，电脑按 kseq 去重。
+uint16_t reqSeq = 0;
+const char* reqAct = nullptr;
+unsigned long reqUntilMs = 0;
+unsigned long reqStateMs = 0;
+
+// 风速长按关闭智能后的 #DUTY 保护：电脑可能还有一帧智能 #DUTY 在路上，那帧只能改 pcDuty，
+// 不能把手动基础改回去。保护一直持续到电脑回 #SMART（它会落盘并下发），最长 3 秒。
+bool smartOffGuard = false;
+unsigned long smartOffGuardUntil = 0;
 
 unsigned long lastContactMs = 0;
 unsigned long lastPeriodMs = 0;
@@ -139,7 +177,8 @@ uint8_t frSeq = 0;
 uint8_t frVer = 0;
 uint16_t frLen = 0;
 uint16_t frPos = 0;
-uint8_t frPayload[520];
+// 收帧缓冲：v4 的 #STATE 最坏约 572 B（8 槽 × 5 点 + v4 字段），收/发用同一上限，留足余量。
+uint8_t frPayload[768];
 uint8_t frCrcLo = 0;
 uint16_t frCrc = 0;
 unsigned long lastRampMs = 0;
@@ -232,16 +271,6 @@ void markPcContact() {
 // 智能离线结束后保持的输出是否生效：有保持值并且电脑还没重新联系上。
 bool offlineHoldActive() {
   return offlineHoldDuty >= 0.0f && !pcOnline();
-}
-
-// 预设显示只在全局智能直控（direct == 1）且电脑在线时有效；
-// 时间表时段开的智能（direct == 2 && schedSmart）不算，按键会先结束时间表接管。
-bool presetEligible() {
-  return direct == 1 && pcOnline() && !offlineMode;
-}
-
-void cancelPreset() {
-  presetShowUntil = 0;
 }
 
 float evaluateCurve(const CurvePoint* pts, float t) {
@@ -558,11 +587,66 @@ void feedBinary(uint8_t b) {
   }
 }
 
+// 时间表状态的线上写法：off/idle/active/yielded。
+const char* schedStateName(uint8_t state) {
+  switch (state) {
+    case SSTATE_IDLE: return "idle";
+    case SSTATE_ACTIVE: return "active";
+    case SSTATE_YIELDED: return "yielded";
+    default: return "off";
+  }
+}
+
+bool parseSchedState(const String& text, uint8_t& out) {
+  if (text.equalsIgnoreCase("off")) {
+    out = SSTATE_OFF;
+  } else if (text.equalsIgnoreCase("idle")) {
+    out = SSTATE_IDLE;
+  } else if (text.equalsIgnoreCase("active")) {
+    out = SSTATE_ACTIVE;
+  } else if (text.equalsIgnoreCase("yielded")) {
+    out = SSTATE_YIELDED;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool requestPending() {
+  return reqAct != nullptr && (long)(reqUntilMs - millis()) > 0;
+}
+
+// 风速长按关智能后的 #DUTY 保护是否生效：电脑回 #SMART 后立即结束，最长 3 秒兜底。
+bool smartOffGuardActive() {
+  if (!smartOffGuard) return false;
+  if ((long)(smartOffGuardUntil - millis()) <= 0) {
+    smartOffGuard = false;
+    return false;
+  }
+  return true;
+}
+
+// 开始一次设备请求：只置字段并上报，本地状态由调用者决定（请求类按键不改本地状态）。
+// kseq 在本次上电内单调递增，0 保留给“没有请求”。
+void beginRequest(const char* action) {
+  reqSeq = (uint16_t)(reqSeq + 1);
+  if (reqSeq == 0) reqSeq = 1;
+  reqAct = action;
+  reqUntilMs = millis() + REQ_WINDOW_MS;
+  reqStateMs = millis();
+}
+
+void requestAction(const char* action) {
+  beginRequest(action);
+  forceDisplay();
+  sendState();
+}
+
 void sendState() {
   if (!SerialBT.hasClient()) return;
 
   String state;
-  state.reserve(512);
+  state.reserve(704);
   state += "#STATE mode=";
   if (isManualMode()) {
     state += 'M';
@@ -607,7 +691,21 @@ void sendState() {
   state += String((int)cfg.periodSec);
   state += " offduty=";
   state += String((int)cfg.offDuty);
-  state += " pc=1\n";
+  // v3.3 追加字段：oled=屏幕开关；smaster/sstate=电脑下发的时间表状态（原样回显）；
+  // 设备按键请求只在 2 秒窗口内出现：kact=<动作> kseq=<序号>，电脑按 kseq 去重。
+  state += " pc=1 oled=";
+  state += displayOn ? '1' : '0';
+  state += " smaster=";
+  state += (schedMaster != 0) ? '1' : '0';
+  state += " sstate=";
+  state += schedStateName(schedState);
+  if (requestPending()) {
+    state += " kact=";
+    state += reqAct;
+    state += " kseq=";
+    state += String((int)reqSeq);
+  }
+  state += '\n';
   if (binaryMode) {
     sendFrame(FRAME_STATE, (const uint8_t*)state.c_str(), (uint16_t)state.length());
   } else {
@@ -684,6 +782,7 @@ uint8_t findSlotByName(const char* name) {
 // 槽位表换完之后对回基础和时间表目标：按名字找回新序号，被删的按决议处理，再生效并上报。
 void resolveSlots(bool wasManual, const char* baseName, bool schedHadSlot, const char* schedName, uint8_t startDuty) {
   bool schedEnded = false;
+  dropPreview();  // 换槽位表是电脑接管，未提交的预览作废
   endSmartHold();  // 换槽位表是电脑接管，智能离线结束后的保持值作废
 
   if (wasManual) {
@@ -820,6 +919,7 @@ void endSmartHold() {
 // #MODE M：自由手动（已是手动且没有挡位）沿用设计 manualDuty；
 // 从槽位、从挡位进入时按进手动的起点规则改用当前输出。
 void enterManual() {
+  dropPreview();  // 电脑接管基础：未提交的预览作废
   bool wasManual = isManualMode();
   bool hadGear = gearNo > 0;
   uint8_t startDuty = manualStartDuty();
@@ -844,6 +944,7 @@ void setAutoMode(int n) {
   }
   mode = (uint8_t)n;
   gearNo = 0;   // 离开手动
+  dropPreview();  // 电脑接管基础：未提交的预览作废
   endSched();   // 结束时间表接管；智能保持
   endSmartHold();  // 电脑明确改基础，智能离线结束后的保持值作废
   lastSrc = 'p';
@@ -855,6 +956,7 @@ void setAutoMode(int n) {
 
 // 电脑把基础改成手动并设风速（#DUTY 作为基础时），和原来一样立即生效。
 void pcManualSet(int value) {
+  dropPreview();  // 电脑接管基础：未提交的预览作废
   endSmartHold();  // 电脑明确改基础，智能离线结束后的保持值作废
   if (!isManualMode()) {
     mode = manualModeIndex();
@@ -866,14 +968,6 @@ void pcManualSet(int value) {
   forceDisplay();
   sendState();
   scheduleSave();
-}
-
-// 智能直控（direct == 1）时按风速键：把按键后的手动基准作为预设值稳定显示 3 秒，
-// 期间 Fan 行最右侧的小星形闪烁；3 秒内再按重新计时，满 3 秒直接回到实时实际值。
-void notePresetFromKey() {
-  if (!presetEligible()) return;
-  presetDuty = cfg.manualDuty;
-  presetShowUntil = millis() + 3000UL;
 }
 
 // 按键改完基础后的收尾：清掉智能离线结束后的保持值（改由基础接管）和 gearNo
@@ -889,72 +983,119 @@ void keyBaseChanged(bool keepOfflineHold) {
   scheduleSave();
 }
 
-// 调速键的公共部分：结束时间表接管，基础是槽位时先按起点规则变成手动；
-// 有挡位或智能离线保持值时，手动基础也从当前输出起步。返回加减前的手动风速。
-int keyEnterManual() {
-  uint8_t startDuty = manualStartDuty();
-  endSched();  // 结束时间表接管；智能保持
-  // 只有自由手动（已是手动、没有挡位、没有保持值）保留设计 manualDuty
-  if (!isManualMode() || gearNo > 0 || offlineHoldActive()) {
-    cfg.manualDuty = startDuty;
-  }
-  mode = manualModeIndex();
-  return cfg.manualDuty;
+// ===== 手动预览（v3.3）=====
+// 预览只改暂存值，不改基础、不改输出。三种结束方式：
+//   1) 5 秒无修改 → 取消，回原模式；
+//   2) 5 秒有修改 → 提交为手动基础；
+//   3) 风速长按 → 直接 0/100（keyManualSet）。
+// 预览期间模式/智能/时间表/OLED 键全部忽略；SCHED 接管中风速键整体屏蔽，先按时间表键退出。
+void dropPreview() {
+  previewActive = false;
+  previewDirty = false;
 }
 
-// 调速键短按：加减 5。起点不是 5 的倍数时先对齐到相邻的 5 的倍数，避免调速后停在 47 这类值。
-void manualStep(int delta) {
-  if (cal != 0) return;  // 校准期间输出归电脑管，按键忽略
-  int start = keyEnterManual();
+void cancelPreview() {
+  bool wasActive = previewActive;
+  dropPreview();
+  if (wasActive) forceDisplay();
+}
+
+// 第一次短按：只进入预览，暂存值取当前实际输出（manualStartDuty 的起点规则）。
+void enterPreview() {
+  if (cal != 0) return;
+  previewActive = true;
+  previewDirty = false;
+  previewDuty = manualStartDuty();
+  previewDeadline = millis() + PREVIEW_TIMEOUT_MS;
+  forceDisplay();
+}
+
+// 预览中 +/−：只改暂存值并按 5 的倍数对齐，输出不动；每次按键重置 5 秒。
+void previewStep(int delta) {
+  if (!previewActive || cal != 0) return;
+  int start = (int)previewDuty;
   int next;
-  if (start % 5 == 0) {
+  if (start % PREVIEW_STEP == 0) {
     next = start + delta;
   } else if (delta > 0) {
-    next = (start / 5 + 1) * 5;  // 47/48 → 50
-  } else if (delta < 0) {
-    next = (start / 5) * 5;      // 47/48 → 45
+    next = (start / PREVIEW_STEP + 1) * PREVIEW_STEP;  // 47/48 → 50
   } else {
-    next = start;
+    next = (start / PREVIEW_STEP) * PREVIEW_STEP;      // 47/48 → 45
   }
-  cfg.manualDuty = (uint8_t)constrain(next, 0, 100);
-  notePresetFromKey();  // 智能直控时临时显示预设值
-  if (!pcOnline()) offlineManual = true;  // 离线按键：从 OFFLINE 转 MANUAL，保持到重连
-  keyBaseChanged(false);
+  next = constrain(next, 0, 100);
+  // 按过 +/− 就算“已修改”（决策说明 2.1）：即使暂存值已经在 0/100 边界、这次按键不改变数值，
+  // 5 秒后也提交手动基础，而不是回退原模式。
+  previewDuty = (uint8_t)next;
+  previewDirty = true;
+  previewDeadline = millis() + PREVIEW_TIMEOUT_MS;
+  forceDisplay();
 }
 
-// 调速键长按：直接设为 100 或 0。
-void keyManualSet(int value) {
-  if (cal != 0) return;  // 校准期间输出归电脑管，按键忽略
-  keyEnterManual();
-  cfg.manualDuty = (uint8_t)constrain(value, 0, 100);
-  notePresetFromKey();  // 智能直控时临时显示预设值
-  if (!pcOnline()) offlineManual = true;  // 离线按键：从 OFFLINE 转 MANUAL，保持到重连
-  keyBaseChanged(false);
-}
-
-// 模式键短按：时间表接管且电脑在线时，只结束接管、回到底层基础，不前进槽位。
-void keyExitSched() {
-  if (cal != 0) return;  // 校准期间输出归电脑管，按键忽略
-  endSched();
+// 把暂存值落到手动基础：设模式/手动值、清挡位、来源记按键，并自己完成刷屏与上报。
+// 智能开着时保留智能（输出仍由智能按新基础控制）；时间表接管在预览中已被屏蔽，这里只兜底。
+void applyPreviewBase() {
+  previewActive = false;
+  previewDirty = false;
+  mode = manualModeIndex();
+  cfg.manualDuty = previewDuty;
+  gearNo = 0;
   lastSrc = 'k';
+  endSmartHold();
+  if (direct == 2) endSched();
+  if (!pcOnline()) offlineManual = true;
   updateControl(true);
+  scheduleSave();
   forceDisplay();
   sendState();
-  scheduleSave();
 }
 
-// 风速键在时间表接管时的第一下：只结束接管并进入手动，不调速；第二下才走正常加减。
-void keySchedToManual() {
-  if (cal != 0) return;  // 校准期间输出归电脑管，按键忽略
-  uint8_t startDuty = manualStartDuty();  // 进手动的起点一律取当前实际输出
-  keyEnterManual();
-  // 自由手动基础时 keyEnterManual 会保留设计值；时间表接管中第一下必须从当前输出起步，
-  // 否则结束 SCHED 后输出会跳到设计 manualDuty。
-  cfg.manualDuty = startDuty;
-  // 20 秒边界：电脑已判离线但迁移还没来得及跑，也要从 OFFLINE 转 MANUAL。
-  // 上面已把 manualDuty 设为当前输出，置位后 computeTarget 走 manualDuty 而不是 offDuty。
+// 预览超时：有修改提交手动基础，无修改回退原模式（不结束 SCHED、不改基础/输出）。
+void commitPreview() {
+  if (!previewActive) return;
+  if (!previewDirty) {
+    cancelPreview();
+    return;
+  }
+  beginRequest("manual");  // 先置请求，随后的 applyPreviewBase 上报的 #STATE 就带 kact/kseq
+  applyPreviewBase();
+}
+
+void previewTick() {
+  if (!previewActive) return;
+  if ((long)(millis() - previewDeadline) < 0) return;
+  if (previewDirty) {
+    commitPreview();
+  } else {
+    cancelPreview();
+  }
+}
+
+// 风速键长按：除校准和 SCHED 接管中外，立即 0/100 并关闭智能。
+// “关闭智能”由电脑持久化 Smart.Enabled=false：设备发 smart_off 请求，同时本地先退出直控，
+// 否则电脑的下一帧智能 #DUTY 会把输出顶回去。
+void keyManualSet(int value) {
+  if (cal != 0) return;
+  if (direct == 2) return;  // SCHED 接管中屏蔽长按，必须先按时间表键退出
+  bool smartOn = (direct == 1);
+  dropPreview();  // 预览中长按：直接 0/100，不再走 5 秒提交
+  uint8_t v = (uint8_t)constrain(value, 0, 100);
+  endSched();
+  endSmartHold();
+  if (smartOn) {
+    // 只在直控中退出时写 pcDuty：先让 computeTarget 立刻回 0/100，并挡住电脑在途的智能帧
+    direct = 0;
+    pcDuty = (float)v;
+    smartOffGuard = true;
+    smartOffGuardUntil = millis() + SMART_OFF_GUARD_MS;
+  }
+  mode = manualModeIndex();
+  cfg.manualDuty = v;
+  gearNo = 0;
+  lastSrc = 'k';
   if (!pcOnline()) offlineManual = true;
-  keyBaseChanged(false);
+  updateControl(true);
+  scheduleSave();
+  requestAction(smartOn ? "smart_off" : "manual");
 }
 
 void nextMode() {
@@ -981,14 +1122,17 @@ void nextMode() {
   }
 
   keyBaseChanged(holdActive);
+  // v3.3：设备端基础变化用显式请求告知电脑（kact=mode），不再只靠 src=k。
+  requestAction("mode");
 }
 
-// 频率键只改 PWM 频率：不碰模式/挡位/手动风速/来源，OFFLINE 继续保持 OFFLINE，输出不变。
+// 频率只由电脑改：不碰模式/挡位/手动风速/来源，OFFLINE 继续保持 OFFLINE，输出不变。
+// v3.3 起频率立即落 NVS，不再只靠 3 秒防抖，保证“记住”。
 void setFrequency(int hz) {
   applyFrequency(hz);
+  saveConfig();
   forceDisplay();
   sendState();
-  scheduleSave();
 }
 
 void handleCommand(const String& raw) {
@@ -1039,7 +1183,9 @@ void handleCommand(const String& raw) {
       return;
     }
     lastContactMs = millis();
-    if (direct != 0 || cal != 0) {
+    // smart_off 保护窗口内也按直控处理：电脑可能还有一帧智能 #DUTY 在路上，
+    // 那帧只能改 pcDuty，不能把手动基础从 0/100 改成别的值。
+    if (direct != 0 || cal != 0 || smartOffGuardActive()) {
       // 电脑直控（校准、智能、开了智能的时段）：只改输出，基础不动，也不写 NVS。
       // 和原来一样立即生效：校准靠 #DUTY 0 停扇后只等几秒就测底噪，不能按 2%/s 慢慢降。
       pcDuty = (float)v;
@@ -1060,6 +1206,86 @@ void handleCommand(const String& raw) {
     }
     lastContactMs = millis();
     setFrequency((int)v);
+    return;
+  }
+
+  // 电脑端 OLED 开关（v3.3）。校准期间强制点亮：忽略关闭命令，只接受点亮。
+  if (cmd == "#OLED") {
+    int v = 0;
+    if (!parseDigits(arg, 0, 1, v)) {
+      err("oled");
+      return;
+    }
+    lastContactMs = millis();
+    if (v == 0 && cal != 0) return;
+    displayOn = (v == 1);
+    displayCleared = false;
+    forceDisplay();
+    sendState();
+    return;
+  }
+
+  // 时间表总开关与接管状态（v3.3）：电脑算好 sstate 下发，设备只负责画时钟并回显。
+  // 格式：#SSTATE <off|idle|active|yielded> [0|1]，也接受 sstate=active smaster=1 的写法；
+  // #SCHEDSTATE 是等价命令名，键名也接受 state=/master=。
+  if (cmd == "#SSTATE" || cmd == "#SCHEDSTATE") {
+    bool haveState = false;
+    bool haveMaster = false;
+    uint8_t newState = schedState;
+    uint8_t newMaster = schedMaster;
+    int pos = 0;
+    while (pos < (int)arg.length()) {
+      int next = arg.indexOf(' ', pos);
+      if (next < 0) next = arg.length();
+      String token = arg.substring(pos, next);
+      token.trim();
+      pos = next + 1;
+      if (token.length() == 0) continue;
+      int eq = token.indexOf('=');
+      String value = (eq > 0) ? token.substring(eq + 1) : token;
+      String key = (eq > 0) ? token.substring(0, eq) : String("");
+      if (eq > 0 && (key.equalsIgnoreCase("smaster") || key.equalsIgnoreCase("master"))) {
+        int m = 0;
+        if (!parseDigits(value, 0, 1, m)) {
+          err("sstate");
+          return;
+        }
+        newMaster = (uint8_t)m;
+        haveMaster = true;
+      } else if (eq > 0 && (key.equalsIgnoreCase("sstate") || key.equalsIgnoreCase("state"))) {
+        if (!parseSchedState(value, newState)) {
+          err("sstate");
+          return;
+        }
+        haveState = true;
+      } else if (eq <= 0) {
+        // 裸 token：既可能是状态词，也可能是电脑实际下发的第二个参数（总开关 0/1，如 "idle 1"）
+        if (parseSchedState(value, newState)) {
+          haveState = true;
+        } else {
+          int m = 0;
+          if (!parseDigits(value, 0, 1, m)) {
+            err("sstate");
+            return;
+          }
+          newMaster = (uint8_t)m;
+          haveMaster = true;
+        }
+      } else {
+        err("sstate");
+        return;
+      }
+    }
+    if (!haveState) {
+      err("sstate");
+      return;
+    }
+    if (!haveMaster) newMaster = (newState == SSTATE_OFF) ? 0 : 1;
+    lastContactMs = millis();
+    schedState = newState;
+    schedMaster = newMaster;
+    forceDisplay();
+    sendState();
     return;
   }
 
@@ -1113,6 +1339,7 @@ void handleCommand(const String& raw) {
       return;
     }
     lastContactMs = millis();
+    dropPreview();  // 电脑接管基础：未提交的预览作废
     endSmartHold();  // 电脑明确改基础，智能离线结束后的保持值作废
     // 基础设为手动并带上挡位序号；direct 不变，智能或时间表继续叠在上面
     mode = manualModeIndex();
@@ -1133,6 +1360,8 @@ void handleCommand(const String& raw) {
       return;
     }
     lastContactMs = millis();
+    dropPreview();  // 电脑接管智能：未提交的预览作废（和 #MODE/#BASE/#SCHED 一致）
+    smartOffGuard = false;  // 电脑已回下发智能状态，风速长按的 #DUTY 保护到此结束
     endSmartHold();  // 电脑明确发智能命令，智能离线结束后的保持值作废
     if (v == 1) {
       // 进入直控前把 pcDuty 设为当前输出，保持到第一条 #DUTY，免得跳到上一次留下的旧值
@@ -1180,6 +1409,7 @@ void handleCommand(const String& raw) {
     }
 
     lastContactMs = millis();
+    dropPreview();  // 电脑接管/结束接管：未提交的预览作废
     endSmartHold();  // 时间表接管是电脑接管，智能离线结束后的保持值作废
     if (end) {
       endSched();
@@ -1206,6 +1436,7 @@ void handleCommand(const String& raw) {
     lastContactMs = millis();
     endSmartHold();  // 校准接管是电脑接管，智能离线结束后的保持值作废
     if (v == 0) {
+      dropPreview();  // 校准结束：预览早已作废，这里只是兜底
       // 结束校准：把另存的 pcDuty 还回去，智能接着按校准前的输出跑
       if (cal != 0) {
         cal = 0;
@@ -1213,11 +1444,22 @@ void handleCommand(const String& raw) {
         updateControl(false);
       }
     } else {
+      // 校准开始时预览已修改：先提交手动基础，再让校准接管（无修改则直接丢弃预览）
+      if (previewActive) {
+        if (previewDirty) {
+          applyPreviewBase();
+        } else {
+          dropPreview();
+        }
+      }
       // 校准开始时另存原来的 pcDuty（测底噪和校准之间切换时不覆盖）；
       // pcDuty 先设为当前输出，保持到第一条 #DUTY
       if (cal == 0) calSavedPcDuty = pcDuty;
       pcDuty = currentDuty;
       cal = (uint8_t)v;
+      // 校准期间强制点亮：设备模式键长按也忽略，校准结束后由电脑重新下发 #OLED
+      displayOn = true;
+      displayCleared = false;
     }
     forceDisplay();
     sendState();
@@ -1231,7 +1473,9 @@ void handleLine(const String& line) {
   markPcContact();  // 收到任何非空电脑行都算联系；首次联系置 pcSeen
 
   if (line == "#HELLO") {
-    SerialBT.print(F("#HELLO 3\n"));
+    char hello[16];
+    snprintf(hello, sizeof(hello), "#HELLO %d\n", PROTO_VERSION);
+    SerialBT.print(hello);
     binaryMode = true;
     resetFrameParser();
     sendState();
@@ -1267,36 +1511,42 @@ void handleLine(const String& line) {
   }
 }
 
-// ===== 按键 =====
+// ===== 按键（v3.3 映射）=====
+// 物理顺序：风速− | 风速+ | 时间表 | 智能 | 模式
+//   GPIO16 = 风速−    GPIO15 = 风速+    GPIO14 = 时间表
+//   GPIO13 = 智能     GPIO12 = 模式
+// 频率键已删除（频率只由电脑 #FREQ 修改）。
+// 预览中只接受风速 +/− 和风速长按；SCHED 接管中风速键与模式短按屏蔽，先按时间表键退出。
 void buttonShort(int index) {
   switch (index) {
-    case 0:
-      // 时间表接管且电脑在线：只退出时间表，不前进槽位
-      if (direct == 2 && pcOnline()) {
-        keyExitSched();
+    case 0:  // 模式：基础循环（SCHED 接管中屏蔽，退出接管用时间表键）
+      if (previewActive || cal != 0 || !pcOnline() || direct == 2) return;
+      nextMode();
+      break;
+    case 1:  // 智能：只发请求，本地不改 direct/schedSmart
+      if (previewActive || cal != 0 || !pcOnline()) return;
+      requestAction(direct == 2 ? "ssmart" : "smart");
+      break;
+    case 2:  // 时间表：短按切换当前时段接管（进入/退出+让出），只发请求
+      if (previewActive || cal != 0 || !pcOnline()) return;
+      requestAction("sched");
+      break;
+    case 3:  // 风速+：第一下只进预览，之后 +5 只改暂存值
+      if (cal != 0) return;
+      if (direct == 2) return;
+      if (previewActive) {
+        previewStep(PREVIEW_STEP);
       } else {
-        nextMode();
+        enterPreview();
       }
       break;
-    case 1:
-      setFrequency((int)cfg.freqHz + 200);
-      break;
-    case 2:
-      setFrequency((int)cfg.freqHz - 200);
-      break;
-    case 3:
-      // 时间表接管时第一下只退出并进手动，不调速
-      if (direct == 2) {
-        keySchedToManual();
+    case 4:  // 风速−：同上，−5
+      if (cal != 0) return;
+      if (direct == 2) return;
+      if (previewActive) {
+        previewStep(-PREVIEW_STEP);
       } else {
-        manualStep(5);
-      }
-      break;
-    case 4:
-      if (direct == 2) {
-        keySchedToManual();
-      } else {
-        manualStep(-5);
+        enterPreview();
       }
       break;
   }
@@ -1304,29 +1554,29 @@ void buttonShort(int index) {
 
 void buttonLong(int index) {
   switch (index) {
-    case 0:
+    case 0:  // 模式长按：OLED 开关；预览/校准/离线忽略，SCHED 中允许
+      // 离线/未连接时设备必须保持点亮（电脑端 OLED 状态只在连接期间有效），所以这里直接忽略
+      if (previewActive || cal != 0 || !pcOnline()) return;
       displayOn = !displayOn;
       displayCleared = false;
       forceDisplay();
+      sendState();
       break;
-    case 1:
-    case 2:
-      setFrequency(FREQ_DEFAULT);
+    case 1:  // 智能长按：只在 SCHED 接管中请求“保存当前 ssmart 到条目”
+      if (previewActive || cal != 0 || !pcOnline() || direct != 2) return;
+      requestAction("ssmartsave");
       break;
-    case 3:
-      // 时间表接管时第一下只退出并进手动，不设 100
-      if (direct == 2) {
-        keySchedToManual();
-      } else {
-        keyManualSet(100);
-      }
+    case 2:  // 时间表长按：切换全局 ScheduleMasterEnabled，只发请求
+      if (previewActive || cal != 0 || !pcOnline()) return;
+      requestAction("schedmaster");
       break;
-    case 4:
-      if (direct == 2) {
-        keySchedToManual();
-      } else {
-        keyManualSet(0);
-      }
+    case 3:  // 风速+ 长按：除校准和 SCHED 外立即 100%
+      if (cal != 0 || direct == 2) return;
+      keyManualSet(100);
+      break;
+    case 4:  // 风速− 长按：除校准和 SCHED 外立即 0%
+      if (cal != 0 || direct == 2) return;
+      keyManualSet(0);
       break;
   }
 }
@@ -1359,16 +1609,43 @@ void handleButtons(unsigned long now) {
 }
 
 // ===== OLED =====
+// 左下角两个 9×9 槽位：蓝牙 x=0..8（实际 7×9 图，左右各 1px 空，调用时传 x=1）、
+// 时钟 x=9..17。都在 y=54..62，底部对齐。
 void drawBluetoothIcon(int x, int y) {
-  // 缩到与一行文字同高（8px）的蓝牙线稿，放在右上角
-  display.drawLine(x + 4, y + 0, x + 4, y + 8, SSD1306_WHITE);
-  display.drawLine(x + 2, y + 2, x + 6, y + 6, SSD1306_WHITE);
-  display.drawLine(x + 6, y + 6, x + 4, y + 8, SSD1306_WHITE);
-  display.drawLine(x + 4, y + 0, x + 6, y + 2, SSD1306_WHITE);
-  display.drawLine(x + 6, y + 2, x + 2, y + 6, SSD1306_WHITE);
+  // 7×9 蓝牙线稿：竖脊居中，两条斜线交叉，上下各一小段接到脊线两端
+  display.drawLine(x + 3, y + 0, x + 3, y + 8, SSD1306_WHITE);
+  display.drawLine(x + 3, y + 0, x + 6, y + 2, SSD1306_WHITE);
+  display.drawLine(x + 6, y + 2, x + 0, y + 6, SSD1306_WHITE);
+  display.drawLine(x + 0, y + 2, x + 6, y + 6, SSD1306_WHITE);
+  display.drawLine(x + 6, y + 6, x + 3, y + 8, SSD1306_WHITE);
 }
 
-// 预设显示的小星形标记：和蓝牙图标一样用线段画，9x8 的实心五角星，(x,y) 是左上角。
+// 9×9 时钟：SSTATE_OFF 不画；IDLE 轮廓；ACTIVE 实心（指针镂空）；YIELDED 轮廓+暂停条。
+// (x,y) 是 9×9 槽位左上角，圆心在 (x+4, y+4)、半径 4。
+void drawClockIcon(int x, int y, uint8_t state) {
+  if (state == SSTATE_OFF) return;
+  int cx = x + 4;
+  int cy = y + 4;
+  if (state == SSTATE_ACTIVE) {
+    display.fillCircle(cx, cy, 4, SSD1306_WHITE);
+    // 指针用黑色“刻”出来，实心圆里能看出 12 点和 3 点方向
+    display.drawLine(cx, cy - 3, cx, cy, SSD1306_BLACK);
+    display.drawLine(cx, cy, cx + 3, cy, SSD1306_BLACK);
+  } else {
+    display.drawCircle(cx, cy, 4, SSD1306_WHITE);
+    if (state == SSTATE_YIELDED) {
+      // 两条暂停竖条
+      display.drawLine(cx - 1, cy - 1, cx - 1, cy + 1, SSD1306_WHITE);
+      display.drawLine(cx + 1, cy - 1, cx + 1, cy + 1, SSD1306_WHITE);
+    } else {
+      // 12 点 + 3 点方向的指针
+      display.drawLine(cx, cy, cx, cy - 2, SSD1306_WHITE);
+      display.drawLine(cx, cy, cx + 2, cy, SSD1306_WHITE);
+    }
+  }
+}
+
+// 预览/编辑的小星形标记：和蓝牙图标一样用线段画，9x8 的实心五角星，(x,y) 是左上角。
 // 竖向上沿对齐文字顶、下沿对齐行底，正好占满 Fan 行 8px，不用字体 '*'（字形偏上）。
 void drawPresetStar(int x, int y) {
   display.drawLine(x + 4, y + 0, x + 4, y + 0, SSD1306_WHITE);
@@ -1407,12 +1684,23 @@ void updateDisplay() {
     display.print(F("CALIB"));
   } else if (cal == 2) {
     display.print(F("AMBIENT"));
+  } else if (previewActive) {
+    // 手动预览：星标是唯一的编辑提示，不显示 EDIT
+    display.print(F("MANUAL"));
   } else if (direct == 2) {
-    // 时间表接管压过基础；该时段开了智能再带 +
-    display.print(F("SCHED"));
+    // 时间表接管：显示实际采纳的目标基础（槽位 2/3 NAME 或 GEAR），+ 取决于该时段 ssmart
+    if (schedSlot >= 1 && schedSlot <= cfg.slotCount) {
+      display.print((int)schedSlot);
+      display.print('/');
+      display.print((int)cfg.slotCount);
+      display.print(' ');
+      display.print(cfg.slots[schedSlot - 1].name);
+    } else {
+      display.print(F("GEAR"));
+    }
     if (schedSmart) display.print('+');
   } else {
-    // 其余如实显示基础，智能开着时在后面加 +
+    // 其余如实显示基础，全局智能开着时在后面加 +
     if (isManualMode()) {
       if (gearNo > 0) {
         display.print(F("GEAR"));
@@ -1431,21 +1719,8 @@ void updateDisplay() {
   display.println();
   display.println();
 
-  // 智能直控期间按了风速键：预设值稳定显示 3 秒，期间右侧小星形约 250 ms 闪一次；
-  // 满 3 秒直接回到实时实际值（不再做预设/实际交替）。
-  // 离开智能、进入离线保持、重连等情况下 presetEligible() 为假，立即取消覆盖。
-  int dutyInt;
-  bool presetActive = false;
-  if (!presetEligible()) {
-    cancelPreset();
-    dutyInt = (int)lroundf(currentDuty);
-  } else if (presetShowUntil != 0 && (long)(presetShowUntil - millis()) > 0) {
-    dutyInt = (int)presetDuty;
-    presetActive = true;
-  } else {
-    cancelPreset();
-    dutyInt = (int)lroundf(currentDuty);
-  }
+  // 预览期间 Fan 行显示暂存值（实际输出不变），否则显示实时输出。
+  int dutyInt = previewActive ? (int)previewDuty : (int)lroundf(currentDuty);
   int rpmEstimate = (int)((dutyInt * FAN_MAX_RPM / 100.0f + 5.0f) / 10.0f) * 10;
   // 固定列："Fan:" 占 4 字符，duty 右对齐 3 位 → '%' 固定在字符 7；
   // 空格后 rpm 右对齐 4 位 → "RPM" 固定在字符 13。整行 16 字符。
@@ -1454,16 +1729,11 @@ void updateDisplay() {
   snprintf(fanLine, sizeof(fanLine), "Fan:%3d%% %4dRPM", dutyInt, rpmEstimate);
   display.println(fanLine);
 
-  // 预设显示期间在 Fan 行（y=16）最右侧画闪烁的小星形：约 250 ms 一个相位的亮/灭。
+  // 预览期间在 Fan 行（y=16）最右侧画闪烁的小星形：约 250 ms 一个相位的亮/灭。
   // 文字只到第 16 字符（x≈96），星形占 x 118..126，和 Fan 行同一竖向中心。
-  if (presetActive && ((millis() / 250UL) % 2UL) == 0UL) {
+  if (previewActive && ((millis() / 250UL) % 2UL) == 0UL) {
     drawPresetStar(118, 16);
   }
-
-  // "Frequency: " 占 11 字符，频率右对齐 5 位 → "Hz" 固定在字符 16。整行 18 字符。
-  char freqLine[24];
-  snprintf(freqLine, sizeof(freqLine), "Frequency: %5uHz", (unsigned int)cfg.freqHz);
-  display.println(freqLine);
 
   // 温度右对齐 4 位，冒号后固定一格；100.0 会占 5 字符，GPU 列右移 1 格，但仍在 21 字符内。
   // 没连接、满 20 秒离线或该路还没收到数据时显示 "  --"（与 %4.1f 同宽）。
@@ -1484,11 +1754,14 @@ void updateDisplay() {
   display.println(tempLine);
 
   display.println();
-  display.println();
-  display.print(F("        hi~ o(*^v^*)O"));
+  display.print(F("       hi~ o(*^v^*)O"));
 
+  // 左下角：蓝牙（已连接时）+ 时间表时钟（离线/校准不画，预览保留）
   if (SerialBT.hasClient()) {
-    drawBluetoothIcon(120, 0);
+    drawBluetoothIcon(1, 54);
+  }
+  if (pcOnline() && cal == 0) {
+    drawClockIcon(9, 54, schedState);
   }
 
   display.display();
@@ -1580,6 +1853,11 @@ void loop() {
     cal = 0;
     direct = 0;
     endSched();
+    dropPreview();  // 上一个会话留下的预览不跨连接
+    reqAct = nullptr;  // 上个会话没发完的请求不跨连接重放（电脑会按新会话序号去重）
+    smartOffGuard = false;  // 新会话：#DUTY 保护由电脑重新下发 #SMART 决定
+    schedState = SSTATE_OFF;  // 时间表状态由电脑重新下发
+    schedMaster = 0;
     pcDuty = currentDuty;
     updateControl(false);
     forceDisplay();
@@ -1588,6 +1866,13 @@ void loop() {
   if (!client) {
     binaryMode = false;
     resetFrameParser();
+    // 断开/未连接时设备必须点亮屏幕（电脑端状态只在连接期间有效）
+    if (lastClient) {
+      dropPreview();  // 预览属于电脑会话：断链后不留在设备上、也不提交
+      displayOn = true;
+      displayCleared = false;
+      forceDisplay();
+    }
   }
   lastClient = client;
 
@@ -1623,6 +1908,7 @@ void loop() {
   }
 
   handleButtons(now);
+  previewTick();  // 预览 5 秒到期：无修改回退、有修改提交
 
   if ((now - lastPeriodMs) >= ((unsigned long)cfg.periodSec * 1000UL)) {
     if (periodHasData) {
@@ -1658,7 +1944,7 @@ void loop() {
       gpuValid = false;
       // 不清 hasLastT：温度显示已由 cpuValid/gpuValid 控制，保留离线前的曲线温度，
       // 让重连后基础/时间表槽位直接按原温度出风，不会先掉到离线风速。
-      cancelPreset();
+      dropPreview();  // 预览中掉线：不提交，避免离线迁移后突然跳到暂存值
       pcDuty = (float)cfg.offDuty;
       forceDisplay();
       // 让仍按 smart=1 跑的电脑尽快看到 smart=0，避免它继续下发的智能 #DUTY 被当成基础设置
@@ -1673,8 +1959,17 @@ void loop() {
       gpuValid = false;
       // 不清 hasLastT：规格只要求温度显示回到“等电脑推送”，
       // 曲线沿用上一次温度是 v3.1.0 的既有行为，避免重连后先掉到离线风速。
-      cancelPreset();
       forceDisplay();
+    }
+
+    // 设备请求窗口内每 250 ms 重发一次 #STATE（电脑按 kseq 去重）；窗口到期后字段消失。
+    if (reqAct != nullptr) {
+      if ((long)(reqUntilMs - now) <= 0) {
+        reqAct = nullptr;
+      } else if ((now - reqStateMs) >= REQ_RESEND_MS) {
+        reqStateMs = now;
+        sendState();
+      }
     }
 
     updateControl(false);
@@ -1687,6 +1982,11 @@ void loop() {
   }
 
   if ((now - lastDisplayMs) >= DISPLAY_INTERVAL_MS) {
+    // 离线/未连接时必须点亮：挡住任何残留的关屏状态（模式长按已在离线时忽略，这里再兜底）
+    if (!pcOnline() && !displayOn) {
+      displayOn = true;
+      displayCleared = false;
+    }
     lastDisplayMs = now;
     updateDisplay();
   }
