@@ -186,6 +186,7 @@ unsigned long lastControlMs = 0;
 unsigned long lastDisplayMs = 0;
 bool displayOn = true;
 bool displayCleared = false;
+bool wasPcOnline = false;   // 上一帧的在线状态，用于“刚离线”时强制点亮一次
 bool dirty = false;
 unsigned long dirtyMs = 0;
 bool lastClient = false;
@@ -1554,9 +1555,10 @@ void buttonShort(int index) {
 
 void buttonLong(int index) {
   switch (index) {
-    case 0:  // 模式长按：OLED 开关；预览/校准/离线忽略，SCHED 中允许
-      // 离线/未连接时设备必须保持点亮（电脑端 OLED 状态只在连接期间有效），所以这里直接忽略
-      if (previewActive || cal != 0 || !pcOnline()) return;
+    case 0:  // 模式长按：OLED 开关；预览/校准忽略，SCHED 中允许
+      // 离线时也允许按键开关：断连/上电只强制点亮一次，之后用户仍可自己关屏。
+      // 连接期间以电脑端状态为准，重连时由电脑重新下发 #OLED。
+      if (previewActive || cal != 0) return;
       displayOn = !displayOn;
       displayCleared = false;
       forceDisplay();
@@ -1645,20 +1647,12 @@ void drawClockIcon(int x, int y, uint8_t state) {
   }
 }
 
-// 预览/编辑的小星形标记：和蓝牙图标一样用线段画，9x8 的实心五角星，(x,y) 是左上角。
-// 竖向上沿对齐文字顶、下沿对齐行底，正好占满 Fan 行 8px，不用字体 '*'（字形偏上）。
+// 预览/编辑标记：居中的 6 辐条星号（类似字体 '*'，但按 9×8 行高居中，不像字形那样偏上）。
+// 三条线都过中心 (x+4, y+3)：竖线 + 两条对角线，占 x+1..x+7、y+0..y+6。
 void drawPresetStar(int x, int y) {
-  display.drawLine(x + 4, y + 0, x + 4, y + 0, SSD1306_WHITE);
-  display.drawLine(x + 3, y + 1, x + 5, y + 1, SSD1306_WHITE);
-  display.drawLine(x + 0, y + 2, x + 8, y + 2, SSD1306_WHITE);
-  display.drawLine(x + 1, y + 3, x + 7, y + 3, SSD1306_WHITE);
-  display.drawLine(x + 2, y + 4, x + 6, y + 4, SSD1306_WHITE);
-  display.drawLine(x + 2, y + 5, x + 3, y + 5, SSD1306_WHITE);
-  display.drawLine(x + 5, y + 5, x + 6, y + 5, SSD1306_WHITE);
-  display.drawLine(x + 1, y + 6, x + 3, y + 6, SSD1306_WHITE);
-  display.drawLine(x + 5, y + 6, x + 7, y + 6, SSD1306_WHITE);
-  display.drawLine(x + 1, y + 7, x + 2, y + 7, SSD1306_WHITE);
-  display.drawLine(x + 6, y + 7, x + 7, y + 7, SSD1306_WHITE);
+  display.drawLine(x + 4, y + 0, x + 4, y + 6, SSD1306_WHITE);
+  display.drawLine(x + 1, y + 1, x + 7, y + 5, SSD1306_WHITE);
+  display.drawLine(x + 7, y + 1, x + 1, y + 5, SSD1306_WHITE);
 }
 
 void updateDisplay() {
@@ -1756,12 +1750,12 @@ void updateDisplay() {
   display.println();
   display.print(F("       hi~ o(*^v^*)O"));
 
-  // 左下角：蓝牙（已连接时）+ 时间表时钟（离线/校准不画，预览保留）
+  // 左下角：蓝牙（已连接时）+ 时间表时钟（离线不画；校准期间按“已让出”画）
   if (SerialBT.hasClient()) {
     drawBluetoothIcon(1, 54);
   }
-  if (pcOnline() && cal == 0) {
-    drawClockIcon(9, 54, schedState);
+  if (pcOnline()) {
+    drawClockIcon(9, 54, cal != 0 ? (uint8_t)SSTATE_YIELDED : schedState);
   }
 
   display.display();
@@ -1982,11 +1976,15 @@ void loop() {
   }
 
   if ((now - lastDisplayMs) >= DISPLAY_INTERVAL_MS) {
-    // 离线/未连接时必须点亮：挡住任何残留的关屏状态（模式长按已在离线时忽略，这里再兜底）
-    if (!pcOnline() && !displayOn) {
+    // 只在“刚离线”这一刻强制点亮一次，之后允许用户用模式键自己关屏；
+    // 连接期间以电脑端 #OLED 为准，重连时由电脑重新下发。
+    bool onlineNow = pcOnline();
+    if (wasPcOnline && !onlineNow) {
       displayOn = true;
       displayCleared = false;
+      forceDisplay();
     }
+    wasPcOnline = onlineNow;
     lastDisplayMs = now;
     updateDisplay();
   }
