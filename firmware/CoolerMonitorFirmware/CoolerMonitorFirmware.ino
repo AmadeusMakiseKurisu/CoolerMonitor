@@ -190,12 +190,20 @@ unsigned long lastControlMs = 0;
 unsigned long lastDisplayMs = 0;
 bool displayOn = true;
 bool displayCleared = false;
+// 20 秒心跳离线时的“强制点亮”临时覆盖：只参与 updateDisplay 的实际绘制，不改 displayOn，
+// 所以 #STATE 的 oled 位仍如实反映电脑/用户保存的设置，电脑不会把这次离线点亮误判成
+// “设备模式键长按”而把用户原先的 #OLED 0 偏好改存成 1（评审 finding #1）。
+// 电脑重新在线、收到 #OLED、按键切屏或新会话/真正断链时清除。
+bool displayOfflineForceOn = false;
 bool dirty = false;
 unsigned long dirtyMs = 0;
 // 蓝牙链路防抖状态（v3.3.2）：hasClient() 由真变假后先挂起 LINK_DEBOUNCE_MS，3 秒内恢复当作
 // 同一会话（不清校准/接管/预览/请求序号、不闪 OFFLINE），满 3 秒才置 linkUp=false 并结束会话。
 bool linkUp = false;
 bool linkDownPending = false;
+// hasClient() 上一拍的采样值：用来识别物理链路的“真→假→真”上升沿。
+// linkUp 仍为真时出现这个上升沿 = 3 秒防抖窗口内的重连，只复位传输层，会话状态不动。
+bool lastRawClient = false;
 unsigned long linkDownAt = 0;
 // 防抖窗口内给显示用的“在线”快照：在链路断开那一刻冻结。窗口里 20 秒心跳可能恰好到期，
 // 不冻结的话 Mode 行/时钟/温度会先切 OFFLINE，链路又在 3 秒内恢复，就闪了一下。
@@ -293,6 +301,12 @@ bool pcOnlineForDisplay() {
 void markPcContact() {
   lastContactMs = millis();
   if (!pcSeen) pcSeen = true;
+  // 电脑重新发来任何一行：20 秒离线时的强制点亮到此结束，屏幕回到 displayOn（电脑/用户设定）。
+  // 置 displayCleared=false 让下一次 updateDisplay 真正清屏，否则关屏会停在强制点亮的旧画面。
+  if (displayOfflineForceOn) {
+    displayOfflineForceOn = false;
+    displayCleared = false;
+  }
 }
 
 // 智能离线结束后保持的输出是否生效：有保持值并且电脑还没重新联系上。
@@ -1261,6 +1275,7 @@ void handleCommand(const String& raw) {
     if (v == 0 && cal != 0) return;
     displayOn = (v == 1);
     displayCleared = false;
+    displayOfflineForceOn = false;  // 电脑明确下发屏幕状态，优先于离线强制点亮
     forceDisplay();
     sendState();
     return;
@@ -1655,7 +1670,10 @@ void buttonLong(int index) {
       // 离线时也允许按键开关：断连/上电只强制点亮一次，之后用户仍可自己关屏。
       // 连接期间以电脑端状态为准，重连时由电脑重新下发 #OLED。
       if (previewActive || cal != 0) return;
-      displayOn = !displayOn;
+      // 按键切屏是用户的明确选择，结束离线强制点亮；取反按“当前可见状态”算：
+      // 离线强制点亮期间 displayOn 可能仍是 0，直接取反会把用户想关的屏幕反而设成开。
+      displayOn = !(displayOn || displayOfflineForceOn);
+      displayOfflineForceOn = false;
       displayCleared = false;
       forceDisplay();
       sendState();
@@ -1752,7 +1770,7 @@ void drawPresetStar(int x, int y) {
 }
 
 void updateDisplay() {
-  if (!displayOn) {
+  if (!displayOn && !displayOfflineForceOn) {
     if (!displayCleared) {
       display.clearDisplay();
       display.display();
@@ -1852,10 +1870,11 @@ void updateDisplay() {
   display.println();
   display.print(F("       hi~ o(*^v^*)O"));
 
-  // 左下角：蓝牙（链路在就画；3 秒防抖窗口内保留，满 3 秒与 OFFLINE 同时消失）+
+  // 左下角：蓝牙（只在“电脑在线”或暂停时画：20 秒心跳超时/满 3 秒离线与 OFFLINE 一起消失；
+  // 3 秒防抖窗口内用冻结快照，不提前消失；暂停不是断开，图标保留）+
   // 时间表时钟（只按 pcOnlineForDisplay() 画：暂停与 3 秒离线自然不画，防抖窗口内冻结不提前消失；
   // 校准期间按“已让出”画）
-  if (pcLinked()) {
+  if (pcOnlineForDisplay() || pcPaused) {
     drawBluetoothIcon(1, 54);
   }
   if (pcOnlineForDisplay()) {
@@ -1880,6 +1899,14 @@ void migrateToOffline() {
   // 校准中的保持值取离线风速（它可能是 PC 测底噪时的 0%），其余取当时的实际输出。
   offlineHoldDuty = (cal != 0) ? (float)cfg.offDuty : currentDuty;
   offlineMode = true;
+  // 20 秒心跳离线与 3 秒断链表现一致：强制点亮屏幕（哪怕电脑在线时下发过 #OLED 0）。
+  // 但点亮只走 displayOfflineForceOn，不改 displayOn：链路还在，下面的 sendState() 会把 oled 如实
+  // 报给仍活着的电脑会话；若直接改 displayOn，电脑会按“设备模式键长按”把用户保存的关屏偏好改成开。
+  // #PAUSE 1 也走这条迁移，但暂停不是断开，屏幕状态必须保持用户/电脑最后设定的值。
+  if (!pcPaused) {
+    displayOfflineForceOn = true;
+    displayCleared = false;
+  }
   // 不清 offlineManual：若按键恰好落在“刚离线、迁移还没来得及跑”的窄窗口里，
   // 那次按键已经把状态转成 MANUAL，不能被这次迁移覆盖回 OFFLINE。
   direct = 0;
@@ -1919,6 +1946,7 @@ void beginPcSession() {
   schedMaster = 0;
   pcPaused = false;  // 暂停只在电脑明确 #PAUSE 1 时成立，新会话从未暂停开始
   offlineManual = false;
+  displayOfflineForceOn = false;  // 新会话按电脑随后下发的 #OLED 对账，不沿用离线强制点亮
   pcDuty = currentDuty;
   updateControl(false);
   forceDisplay();
@@ -1938,6 +1966,7 @@ void endPcSession() {
   // 断开/未连接时设备必须点亮屏幕（电脑端状态只在连接期间有效）
   displayOn = true;
   displayCleared = false;
+  displayOfflineForceOn = false;  // 真正的亮屏已由 displayOn 表达，不再叠加离线覆盖
   migrateToOffline();
   forceDisplay();
 }
@@ -2018,6 +2047,14 @@ void loop() {
       // 上电首次连接，或真正离线后的重新上线：只在“离线→上线”这个边界开新会话
       linkUp = true;
       beginPcSession();
+    } else if (!lastRawClient) {
+      // 3 秒防抖窗口内的物理重连（hasClient() 假→真、linkUp 仍为真）：只复位传输层，
+      // 会话状态（cal/direct/preview/reqSeq/schedState/offlineMode/offlineHoldDuty）全部保留。
+      // 电脑重开串口后首帧是 ASCII #HELLO，必须先摘掉上一会话的 binaryMode，
+      // 否则 #HELLO 会先被下面的 feedBinary() 吃掉，握手永远完不成。
+      binaryMode = false;
+      resetFrameParser();
+      rxLen = 0;
     }
     linkDownPending = false;
   } else if (linkUp) {
@@ -2040,6 +2077,8 @@ void loop() {
       endPcSession();
     }
   }
+  // 两拍都要记录，才能在 rawClient 由真变假时留下下降沿，供下一次上升沿判定使用
+  lastRawClient = rawClient;
 
   // 非阻塞行缓冲：蓝牙可能把一行拆成多个包，绝不能在 loop 里等换行。
   while (SerialBT.available()) {
@@ -2103,6 +2142,11 @@ void loop() {
       offlineMode = false;
       offlineHoldDuty = -1.0f;
       offlineManual = false;
+      // 电脑重新在线：20 秒离线时的强制点亮覆盖结束（正常情况下 markPcContact 已先清掉，这里兜底）
+      if (displayOfflineForceOn) {
+        displayOfflineForceOn = false;
+        displayCleared = false;
+      }
       cpuValid = false;
       gpuValid = false;
       // 不清 hasLastT：规格只要求温度显示回到“等电脑推送”，
