@@ -942,7 +942,9 @@ uint8_t manualModeIndex() {
 }
 
 // 进手动的起点：一律取当前实际输出，避免按键/电脑进手动时输出跳变。
-// 要在结束接管、换槽位表之前调用。（手动预览不用这个起点：v3.3.2 起取存储的 cfg.manualDuty。）
+// 要在结束接管、换槽位表之前调用。（手动预览的起点按基础区分：只有真正的自由手动
+// （无挡位、电脑在线、direct==0）取存储的 cfg.manualDuty，其余状态同样用这个当前输出
+// 起点，见 enterPreview()。）
 uint8_t manualStartDuty() {
   return (uint8_t)constrain((int)lroundf(currentDuty), 0, 100);
 }
@@ -1044,13 +1046,18 @@ void cancelPreview() {
   if (wasActive) forceDisplay();
 }
 
-// 第一次短按：只进入预览，暂存值取存储的手动基础 cfg.manualDuty（预设值），不用当前实际输出，
-// 所以从槽位/智能/时间表预览时不会先把实际输出当成起点。从其它模式切手动仍用当前输出。
+// 第一次短按：只进入预览。起点按当前基础区分：只有真正的自由手动（无挡位、电脑在线、
+// 未开智能、非 SCHED 接管，此时 computeTarget 按基础取 cfg.manualDuty）取存储的
+// 手动基础（预设值）；从槽位/挡位/智能/时间表/离线或暂停保持进入时取当前实际输出
+// （manualStartDuty()，暂停/离线时即冻结值），提交后成为新的手动预设。
 void enterPreview() {
   if (cal != 0) return;
   previewActive = true;
   previewDirty = false;
-  previewDuty = cfg.manualDuty;
+  // 只有真正的自由手动（无挡位、电脑在线、direct==0）从预设值起步；其余状态
+  // （槽位/挡位/智能/时间表/离线或暂停保持）一律取切换瞬间的实际输出（暂停/离线时
+  // 即冻结值），避免提交时输出从当前值跳到旧预设。提交后它成为新的手动预设。
+  previewDuty = (isManualMode() && gearNo == 0 && direct == 0 && pcOnline()) ? cfg.manualDuty : manualStartDuty();
   previewDeadline = millis() + PREVIEW_TIMEOUT_MS;
   forceDisplay();
 }
