@@ -1321,13 +1321,17 @@ public partial class MainWindow : Window
                 _smartEngine.Reset();
                 ResetDeviceSmartResend();
                 ClearSmartOverride();
-                // 设备基础自己会保留，接管却只存在于电脑的记忆里：断开后清掉，连上后重新对账
-                ClearPendingScheduleEntry();
-                ClearScheduleTakeoverState();
+                // 断开后保留接管记忆（计划 1.3）：_scheduleOccurrence / _appliedScheduleKey /
+                // _pendingScheduleEntry / _scheduleChainActive / 让出键都留着，模式行整体变暗显示当前接管；
+                // 只复位链路上的瞬时状态，重连由 ReconcileAfterReconnectAsync 按窗口重算。
+                SuspendScheduleTakeoverState();
                 _lastScheduleDisplaySignature = null;
                 _scheduleDisplayRetryAfter = DateTime.MinValue;
                 _lastDeviceRequestSeq = 0;
                 _serialClient.SetHeartbeatEnabled(ShouldSendHeartbeat());
+                // 断开后按离线规则重画模式行：保留的接管记忆仍点亮 SCHED 与目标，AUTO 改按电脑记忆/该时段
+                // 有效智能显示；整行变暗由 UpdateControlAvailability 的 canSendBase 负责。
+                UpdateModeButtonsFromState();
                 break;
         }
 
@@ -2076,6 +2080,13 @@ public partial class MainWindow : Window
             AppendLog(LogLevel.Info, "连接对账：当前没有生效中的时段，结束时间表接管");
             await ExitScheduleTakeoverAsync(ReconcileSource, yieldPeriod: false);
         }
+        else if (_pendingScheduleEntry is not null)
+        {
+            // 断开期间保留的待接管记录已经失效（没有生效窗口、设备也没有接管）：清掉，避免时间表页
+            // 继续显示“待接管…设备就绪后自动接管”，也避免挡住设备智能的离线补发。
+            ClearPendingScheduleEntry();
+            AppendLog(LogLevel.Info, "连接对账：当前没有生效中的时段，已清除断开期间保留的待接管记录");
+        }
 
         // 刚退出接管的那一步已按接管前的开关决定发不发 #SMART 1，不重复发。
         // 其余情况：不在接管、全局智能开、设备 smart 为 0 才恢复；接管期间绝不为全局智能发 #SMART 1（它会结束接管）
@@ -2474,9 +2485,9 @@ public partial class MainWindow : Window
         _deviceState is not null &&
         !_isPaused;
 
-    /// <summary>预设风速条能否拖动：接管中与校准期锁定；实时基础不是自由手动时也锁定，离线/暂停仍可编辑。</summary>
+    /// <summary>预设风速条能否拖动：实时接管中与校准期锁定；实时基础不是自由手动时也锁定，离线/暂停仍可编辑（计划 1.4）。</summary>
     private bool CanDragPresetDuty() =>
-        !IsScheduleTakeoverActive &&
+        !IsLiveScheduleTakeover &&
         !_noiseCalibrationRunning &&
         (!IsSpeedFlowLive || _deviceState is { IsManual: true, GearNumber: 0 });
 
@@ -3008,12 +3019,15 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// AUTO 段是否点亮：设备为实时依据时按设备上报（含点击后的“即将生效”值）；
-    /// 否则（离线/暂停/从未连接）按全局 Smart.Enabled（计划 1.6，覆盖原来按 state 判据的分支）。
+    /// 接管中（含离线/暂停保留的接管记忆）按该时段三态解析出的有效值——与智能页开关一致；
+    /// 其余（离线/暂停/从未连接且不在接管）按全局 Smart.Enabled（计划 1.6）。
     /// </summary>
     private bool IsAutoSegmentLit =>
         IsDeviceAuthoritative && _deviceState is { } state
             ? IsSmartActiveForUi(state)
-            : Smart.Enabled;
+            : _scheduleOccurrence is { } current
+                ? ResolveScheduleSmart(current.Entry)
+                : Smart.Enabled;
 
     /// <summary>
     /// 按设备上报点亮：基础段只亮一个，接管中改亮该时段的目标；AUTO、SCHED 各自独立；
@@ -3041,17 +3055,18 @@ public partial class MainWindow : Window
                 if (string.Equals(toggle.Tag as string, ModeTagAuto, StringComparison.Ordinal))
                 {
                     toggle.IsChecked = IsAutoSegmentLit;
-                    // 离线/暂停时 AUTO 按全局开关点亮（仍可点击修改），提示写明何时下发
-                    SetSegmentToolTip(toggle, state is null
-                        ? _isPaused
-                            ? (Smart.Enabled
-                                ? "全局智能已开启，恢复推送后生效"
-                                : "智能调节已关闭；恢复推送后可开启")
-                            : (Smart.Enabled
-                                ? "全局智能已开启，连接设备后生效"
-                                : "智能调节已关闭；连接设备后可开启")
-                        : takeover
-                            ? "该时段的智能三态：继承/强制开/强制关；全局开关只编辑全局值"
+                    // 接管中（含离线/暂停保留的接管记忆）AUTO 显示该时段的有效智能，提示写清三态语义；
+                    // 其余离线/暂停按全局开关点亮（仍可点击修改），提示写明何时下发
+                    SetSegmentToolTip(toggle, takeover
+                        ? "该时段的智能三态：继承/强制开/强制关；全局开关只编辑全局值"
+                        : state is null
+                            ? _isPaused
+                                ? (Smart.Enabled
+                                    ? "全局智能已开启，恢复推送后生效"
+                                    : "智能调节已关闭；恢复推送后可开启")
+                                : (Smart.Enabled
+                                    ? "全局智能已开启，连接设备后生效"
+                                    : "智能调节已关闭；连接设备后可开启")
                             : "智能调节开关，与智能调节页的开关是同一个");
                 }
                 else if (string.Equals(toggle.Tag as string, ModeTagSched, StringComparison.Ordinal))
@@ -3219,10 +3234,16 @@ public partial class MainWindow : Window
     /// <summary>电脑记忆中的时间表接管；设备上报的 sched 只用来核对，不单独作为“接管中”的依据。</summary>
     private bool IsScheduleTakeoverActive => _scheduleOccurrence is not null;
 
-    /// <summary>接管中锁定基础：点基础段、拖基准风速条、应用挡位都不生效，只提示。</summary>
+    /// <summary>
+    /// 实时的接管（计划 1.4）：已连接 + 握手通过 + 非暂停 + 接管中。
+    /// 离线/暂停时接管只是电脑侧的记忆，不应把基础编辑锁死，只有实时的接管才拦截。
+    /// </summary>
+    private bool IsLiveScheduleTakeover => IsScheduleTakeoverActive && IsSpeedFlowLive;
+
+    /// <summary>接管中锁定基础：点基础段、拖基准风速条、应用挡位都不生效，只提示。只在实时接管时拦。</summary>
     private bool BlockBaseChangeByTakeover()
     {
-        if (!IsScheduleTakeoverActive)
+        if (!IsLiveScheduleTakeover)
         {
             return false;
         }
@@ -3736,7 +3757,6 @@ public partial class MainWindow : Window
             $"{source}：时间表时段 {entry.WindowText} 的智能已改为“{ScheduleSmartInfo.DisplayName(mode)}”，已写入时间表");
 
         bool current = IsScheduleTakeoverActive && ReferenceEquals(_scheduleOccurrence?.Entry, entry);
-        bool connected = _serialClient.State == ConnectionState.Connected && _isEnhanced;
         if (current)
         {
             // 用户在电脑上显式改当前条目的三态：条目存储值优先，丢弃设备端临时 ssmart
@@ -3755,9 +3775,11 @@ public partial class MainWindow : Window
             RefreshTray();
         }
 
-        if (current && connected && _scheduleOccurrence is { } occurrence)
+        // 接管中改当前条目：实时连接就重发 #SCHED；暂停/未连接走 Enter 的 localOnly 分支，
+        // 只刷新待接管记录（返回 true），不会因为“发不出去”把三态回滚成失败。
+        if (current && _scheduleOccurrence is { } occurrence)
         {
-            bool ok = await EnterScheduleTakeoverAsync(occurrence, source);
+            bool ok = await EnterScheduleTakeoverAsync(occurrence, source, localOnly: true);
             if (!ok)
             {
                 // 重发失败：三态回滚到改之前，避免界面停在失败值
@@ -3839,8 +3861,22 @@ public partial class MainWindow : Window
         if (IsScheduleTakeoverActive)
         {
             AppendLog(LogLevel.Info, $"{source}：结束时间表接管，本时段不再接管");
+            // 暂停/离线时 10 秒评估可能还没把跨过边界的过期记忆换掉：这时让出键要记在当前窗口上，
+            // 否则只让出已结束的旧窗口，恢复推送/重连后当前窗口又会被接管。
+            if (!IsSpeedFlowLive &&
+                _scheduleOccurrence is { } shown &&
+                GetScheduleCandidate(DateTime.Now, includeYielded: true) is { } currentNow &&
+                !string.Equals(ScheduleYieldKey(shown), ScheduleYieldKey(currentNow), StringComparison.Ordinal))
+            {
+                AddScheduleYieldKey(ScheduleYieldKey(currentNow));
+            }
+
             ShowNotice(
-                deviceOrigin ? "设备端：已退出时间表接管，本时段记让出" : "已退出时间表模式",
+                deviceOrigin
+                    ? "设备端：已退出时间表接管，本时段记让出"
+                    : IsSpeedFlowLive
+                        ? "已退出时间表模式"
+                        : "已退出，恢复后按电脑状态对账",
                 ToastTone.Warning,
                 "sched-exit",
                 source: deviceOrigin ? "设备端" : "时间表",
@@ -3851,13 +3887,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced || _deviceState is null)
-        {
-            ShowNotice("设备未连接，无法交给时间表", ToastTone.Warning, "sched-offline", source: "时间表");
-            return;
-        }
-
-        // 让出后再点 SCHED：这一窗口重新交给时间表，所以已让出的时段在这里也算候选
+        // 让出后再点 SCHED：这一窗口重新交给时间表，所以已让出的时段在这里也算候选。
+        // 进入不再要求已连接（计划 1.2）：离线/暂停时由 Enter 的 local 分支本地记待接管。
         ScheduleOccurrence? active = GetScheduleCandidate(DateTime.Now) ?? GetScheduleCandidate(DateTime.Now, includeYielded: true);
         if (active is null)
         {
@@ -3874,7 +3905,7 @@ public partial class MainWindow : Window
 
         RemoveScheduleYieldKey(ScheduleYieldKey(active));
         AppendLog(LogLevel.Info, $"{source}：交给时间表");
-        bool entered = await EnterScheduleTakeoverAsync(active, source);
+        bool entered = await EnterScheduleTakeoverAsync(active, source, localOnly: true);
         if (!entered)
         {
             ShowNotice(
@@ -3892,8 +3923,10 @@ public partial class MainWindow : Window
     /// <summary>
     /// 进入（或重新下发）时间表接管：目标是槽位发 #SCHED s 序号 末位，是挡位发 #SCHED d 风速 末位，
     /// 末位是该时段三态解析出的有效智能开关（继承 = 全局 Smart.Enabled）。
+    /// localOnly：点 SCHED 这类用户操作在离线/暂停时允许“本地接管”——只写电脑侧记忆并记待接管，
+    /// 不发命令；恢复推送/重连后由 ReconcileAfterReconnectAsync 按窗口重算。
     /// </summary>
-    private async Task<bool> EnterScheduleTakeoverAsync(ScheduleOccurrence occurrence, string source)
+    private async Task<bool> EnterScheduleTakeoverAsync(ScheduleOccurrence occurrence, string source, bool localOnly = false)
     {
         // 总开关关闭：所有入口（定时评估、连接对账、暂停恢复、点 SCHED、槽位同步等）都不接管
         if (!_library.ScheduleMasterEnabled)
@@ -3912,7 +3945,40 @@ public partial class MainWindow : Window
             return false;
         }
 
-        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
+        // 实时 = 已连接 + 握手通过 + 没有暂停推送；离线/暂停时 #SCHED 会被固件或 SendControlCommandAsync 丢弃
+        bool live = _serialClient.State == ConnectionState.Connected && _isEnhanced && !_isPaused;
+        if (!live && localOnly)
+        {
+            // 本地接管（计划 1.2）：模式行点亮、记待接管，不发命令。
+            // 不调 _smartEngine.ResumeFrom——离线没有设备帧，会把续算起点设成陈旧 Duty；恢复后的真发送路径再续算。
+            RemoveScheduleYieldKey(ScheduleYieldKey(occurrence));
+            _scheduleOccurrence = occurrence;
+            // “已成功下发”标记必须留空：否则 EvaluateScheduleAsync 的同一 occurrence 短路会清掉待接管记录
+            _appliedScheduleKey = null;
+            _pendingScheduleEntry = entry;
+            _pendingScheduleSendFailed = false;
+            _scheduleChainActive = true;
+            _lastSmartSentDuty = null;
+            _lastSmartDecision = null;
+            LoadSmartControls();
+            UpdateModeButtonsFromState();
+            UpdateControlAvailability();
+            UpdateCurveRow();
+            UpdateSmartUi();
+            UpdateScheduleUi();
+            AppendLog(
+                LogLevel.Info,
+                $"{source}：时间表目标 {description} 已记为待接管，连接或恢复推送后下发");
+            ShowNotice(
+                "已记为待接管，连接或恢复推送后下发",
+                ToastTone.Info,
+                "sched-pending",
+                writeLog: false,
+                source: "时间表");
+            return true;
+        }
+
+        if (!live)
         {
             if (_scheduleOccurrence is null)
             {
@@ -4050,17 +4116,30 @@ public partial class MainWindow : Window
             YieldCurrentOccurrence();
         }
 
-        // 退出接管回到接管前的底层基础；智能是否恢复看当前全局开关（时间表强制值随接管结束失效）
+        // 退出接管回到接管前的底层基础；智能是否恢复看当前全局开关（时间表强制值随接管结束失效）。
+        // 这两步必须在下面的离线/暂停早退之前算：早退也不能丢让出键或接管前的智能状态。
         bool restoreSmart = Smart.Enabled && _scheduleOccurrence is not null;
         ClearScheduleTakeoverState();
-        AppendLog(LogLevel.Info, $"{reason}：时间表接管已结束");
         UpdateControlAvailability();
 
-        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced)
+        // 暂停或未连接时只本地退出（计划 1.2）：不记“待恢复智能”标志，恢复推送/重连由
+        // ReconcileAfterReconnectAsync 按电脑状态对账。
+        if (_serialClient.State != ConnectionState.Connected || !_isEnhanced || _isPaused)
         {
+            AppendLog(
+                LogLevel.Info,
+                _isPaused
+                    ? $"{reason}：暂停推送中，已本地退出时间表接管（未下发命令，恢复后按电脑状态对账）"
+                    : $"{reason}：设备未连接，已本地退出时间表接管（未下发命令，恢复后按电脑状态对账）");
+            UpdateModeButtonsFromState();
+            UpdateCurveRow();
+            UpdateSmartUi();
+            UpdateScheduleUi();
+            RefreshTray();
             return;
         }
 
+        AppendLog(LogLevel.Info, $"{reason}：时间表接管已结束");
         _scheduleExitInFlightUntil = DateTime.Now.Add(ScheduleExitEchoWindow);
         bool ok;
         if (restoreSmart)
@@ -4088,6 +4167,20 @@ public partial class MainWindow : Window
         UpdateScheduleUi();
         RefreshTray();
         _ = SyncScheduleDisplayStateAsync();
+    }
+
+    /// <summary>
+    /// 断开连接时保留接管记忆（计划 1.3）：_scheduleOccurrence（接管记忆本体）、_appliedScheduleKey（已成功下发标记）、
+    /// _pendingScheduleEntry（待下发记录）、_scheduleChainActive 和持久化的让出键都不动，
+    /// 只复位链路瞬时的“退出回显窗口”和“下发失败”标记，重连后由 ReconcileAfterReconnectAsync 按窗口重算。
+    /// 设备端的临时 ssmart 覆盖属于上一个设备会话（v3.3.3 断开时本就会清），这里显式清掉，
+    /// 避免重连落在同一 occurrence 时把设备端的临时智能状态静默重发。
+    /// </summary>
+    private void SuspendScheduleTakeoverState()
+    {
+        _scheduleExitInFlightUntil = DateTime.MinValue;
+        _pendingScheduleSendFailed = false;
+        ClearScheduleSmartOverride();
     }
 
     /// <summary>
@@ -8480,7 +8573,8 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 清“待接管”及它的失败标记。总开关关闭、下发失败、退出接管（<see cref="ClearScheduleTakeoverState"/>）、
-    /// 删除条目、断开、关闭程序都走这里，避免残留“待应用”提示。
+    /// 删除条目、重连对账发现没有生效窗口、关闭程序都走这里，避免残留“待应用”提示。
+    /// 断开连接不清（计划 1.3：保留待接管记录，到重连时再按时段对账）。
     /// </summary>
     private void ClearPendingScheduleEntry()
     {
@@ -8769,14 +8863,6 @@ public partial class MainWindow : Window
             return ScheduleApplyResult.NoActivePeriod;
         }
 
-        // 暂停推送或最近一次采样没有温度时心跳是关的，设备满 20 秒会自己清掉时间表接管（固件 4.1.1）。
-        // 这时既不自动接管也不发 #SCHED，否则 10 秒评估会重新接管、设备再离线清掉，形成重入循环。
-        // 恢复推送后由 TogglePause 触发一次评估；重连接管仍由 ReconcileAfterReconnectAsync 负责。
-        if (_isPaused || !_lastSampleHadData)
-        {
-            return ScheduleApplyResult.Paused;
-        }
-
         _scheduleApplying = true;
         try
         {
@@ -8788,6 +8874,27 @@ public partial class MainWindow : Window
 
             DateTime now = DateTime.Now;
             ScheduleOccurrence? active = GetScheduleCandidate(now);
+
+            // 接管记忆和当前窗口脱节（暂停/离线期间跨过了时段边界）：旧窗口已经结束，不能继续把它显示成“接管中”，
+            // 否则点 SCHED 只让出过期窗口的键，恢复后当前窗口又被接管。实时可下发时由后面的 Enter 直接覆盖（保持原行为）；
+            // 这里只处理不能下发的状态：本地结束旧接管，当前窗口记待应用或等用户点 SCHED 本地进入
+            //（进入接管仍要求实时连接，计划 1.3）。没有有效温度时也不能进入接管，所以和暂停一样按非实时处理；
+            // 退出本身允许下发（Exit 自己的门禁只看连接与暂停）。
+            // 比较用让出键（时段 Id + 窗口开始），不用 occurrence.Key：后者含目标/三态，编辑当前时段会让 Key 变但窗口没变。
+            bool canPush = _serialClient.State == ConnectionState.Connected && _isEnhanced && !_isPaused && _lastSampleHadData;
+            if (!canPush &&
+                active is not null &&
+                _scheduleOccurrence is { } staleOccurrence &&
+                !string.Equals(ScheduleYieldKey(staleOccurrence), ScheduleYieldKey(active), StringComparison.Ordinal))
+            {
+                AppendLog(
+                    LogLevel.Info,
+                    $"时间表：接管记忆里的窗口（{staleOccurrence.Entry.WindowText}）已不是当前窗口（{active.Entry.WindowText}），本地结束旧接管");
+                await ExitScheduleTakeoverAsync("时间表窗口已变化", yieldPeriod: false);
+                _pendingScheduleEntry = active.Entry;
+                _pendingScheduleSendFailed = false;
+                UpdateScheduleUi();
+            }
 
             // 接管中的时段出了变故、又没有别的时段可接时的退出原因。被取消启用的和点 SCHED 退出一样记让出，
             // 本窗口不再接管；被删除的条目不会再是候选；目标被删的等用户在那一行重新选目标（E10、E13）
@@ -8830,6 +8937,16 @@ public partial class MainWindow : Window
                 UpdateScheduleUi();
                 UpdateSmartUi();
                 return ScheduleApplyResult.NoActivePeriod;
+            }
+
+            // 暂停推送或最近一次采样没有温度时心跳是关的，设备满 20 秒会自己清掉时间表接管（固件 4.1.1）。
+            // 这个门禁只挡“进入接管”，必须放在 active 为空（窗口已过）的分支之后：那时允许本地结束接管，
+            // 否则过期窗口会一直亮着 SCHED；也不能整个删掉 !_lastSampleHadData，否则没有温度时又自动接管，
+            // 与设备 20 秒自动清接管形成重入循环。恢复推送后由 TogglePause 触发一次评估；
+            // 重连接管仍由 ReconcileAfterReconnectAsync 负责。
+            if (_isPaused || !_lastSampleHadData)
+            {
+                return ScheduleApplyResult.Paused;
             }
 
             // “重新下发当前时段”只在接管中可用：有生效时段但没在接管（例如已让出）时什么都不做
