@@ -2316,12 +2316,15 @@ public partial class MainWindow : Window
         bool v4 = connected && _isEnhanced && _serialClient.SupportsFirmwareV4;
         bool v3 = connected && _isEnhanced && _serialClient.IsDegradedV3;
         bool calibrating = _noiseCalibrationRunning;
+        bool savedOn = _settings.OledDisplayEnabled;
 
         _oledUiLoading = true;
         try
         {
-            OledDisplayCheckBox.IsChecked = _settings.OledDisplayEnabled;
-            OledDisplayCheckBox.IsEnabled = v4 && !calibrating && !_oledToggleBusy;
+            OledDisplayCheckBox.IsChecked = savedOn;
+            // v3.3.6：未连接/暂停也能先改（只写 config），重连或恢复推送后由对账下发；
+            // 只有“连接着但还没握手”和 v3 旧固件才禁用。
+            OledDisplayCheckBox.IsEnabled = !calibrating && !_oledToggleBusy && !v3 && (!connected || v4);
         }
         finally
         {
@@ -2331,14 +2334,16 @@ public partial class MainWindow : Window
         OledStateText.Text = calibrating
             ? "校准中：强制点亮（电脑开关禁用）"
             : !connected
-                ? "设备未连接（点亮）"
+                ? $"设备未连接（强制点亮），恢复后按此设置{savedOn switch { true => "开启", false => "关闭" }}"
                 : v3
                     ? "固件不支持（协议 v3）"
                     : !_isEnhanced
                         ? "等待固件握手"
-                        : (_deviceState?.DisplayOn ?? _settings.OledDisplayEnabled)
-                            ? "已开启"
-                            : "已关闭";
+                        : _isPaused
+                            ? $"已暂停，恢复推送后按此设置{savedOn switch { true => "开启", false => "关闭" }}"
+                            : (_deviceState?.DisplayOn ?? savedOn)
+                                ? "已开启"
+                                : "已关闭";
 
         if (OledFirmwareHintText is not null)
         {
@@ -2355,9 +2360,9 @@ public partial class MainWindow : Window
 
         bool desired = OledDisplayCheckBox.IsChecked == true;
         bool connected = _serialClient.State == ConnectionState.Connected && _isEnhanced;
-        if (!connected || !_serialClient.SupportsFirmwareV4 || _noiseCalibrationRunning)
+        if (_noiseCalibrationRunning || (connected && !_serialClient.SupportsFirmwareV4))
         {
-            // 未连接/旧固件/校准：开关应已置灰，兜底把界面拨回持久化值
+            // 校准中 / 连接着但固件不支持（v3 或还没握手）：开关应已置灰，兜底把界面拨回持久化值
             _oledUiLoading = true;
             try
             {
@@ -2368,6 +2373,19 @@ public partial class MainWindow : Window
                 _oledUiLoading = false;
             }
 
+            return;
+        }
+
+        // v3.3.6：未连接/暂停时与其它离线编辑一致——只写 config，命令延后。
+        // 重连或恢复推送后由 ReconcileAfterReconnectAsync 的 ApplyOledStateAsync 下发。
+        if (!connected || _isPaused)
+        {
+            _settings.OledDisplayEnabled = desired;
+            SettingsStore.Save(_settings);
+            AppendLog(
+                LogLevel.Info,
+                $"设备 OLED 已设置为{(desired ? "开启" : "关闭")}（{(!connected ? "重连后" : "恢复推送后")}下发）");
+            UpdateOledUi();
             return;
         }
 

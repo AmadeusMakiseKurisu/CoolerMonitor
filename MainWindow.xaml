@@ -256,7 +256,7 @@
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="∿" FontSize="15" VerticalAlignment="Center" HorizontalAlignment="Left" />
-                                    <TextBlock Grid.Column="1" Text="曲线与 GEAR" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="曲线与挡位" VerticalAlignment="Center" />
                                 </Grid>
                             </RadioButton>
 
@@ -784,7 +784,7 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel>
-                                <TextBlock Text="曲线与 GEAR" Style="{StaticResource PageTitleTextStyle}" />
+                                <TextBlock Text="曲线与挡位" Style="{StaticResource PageTitleTextStyle}" />
                                 <TextBlock Text="5 点占空比曲线、自动 SLOT 与 MANUAL GEAR；RPM 仅作辅助预览，设备侧按占空比下发。"
                                            Style="{StaticResource PageSubtitleTextStyle}" />
                             </StackPanel>
@@ -2834,7 +2834,7 @@
                                                           Content="设备 OLED 显示"
                                                           Checked="OledDisplay_Changed"
                                                           Unchecked="OledDisplay_Changed"
-                                                          ToolTip="电脑端状态保存到 config.json；断开/未连接时设备自动点亮，校准期间强制点亮。协议 v3 旧固件不支持这个开关。" />
+                                                          ToolTip="电脑端状态保存到 config.json；未连接/暂停时只保存，重连或恢复推送后下发；断开/未连接时设备自动点亮，校准期间强制点亮。协议 v3 旧固件不支持这个开关。" />
                                                 <TextBlock x:Name="OledStateText"
                                                            Text="设备未连接（点亮）"
                                                            FontSize="10"
@@ -2952,7 +2952,7 @@
                                                            FontSize="12"
                                                            FontWeight="Medium"
                                                            Foreground="{DynamicResource TextPrimaryBrush}" />
-                                                <TextBlock Text="曲线与 GEAR · SmartControl · 时间表 · 噪音校准"
+                                                <TextBlock Text="曲线与挡位 · SmartControl · 时间表 · 噪音校准"
                                                            FontSize="10.5"
                                                            Foreground="{DynamicResource TextMutedBrush}"
                                                            TextWrapping="Wrap"
