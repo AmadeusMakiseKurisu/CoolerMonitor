@@ -114,6 +114,7 @@ public partial class MainWindow : Window
 
     // 智能调节与时间表（PC 端计算，profiles.json v4 持久化：全局策略 + 按基础学习/覆盖 + 时段三态）
     private readonly SmartControlEngine _smartEngine = new();
+    private readonly SmartControlEngine _previewEngine = SmartControlEngine.CreatePreview();   // 离线/暂停干跑（计划 1.3）
     private readonly DispatcherTimer _scheduleTimer = new() { Interval = TimeSpan.FromSeconds(10) };
     private readonly DispatcherTimer _slotsSyncTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
     private readonly DispatcherTimer _librarySaveTimer = new() { Interval = TimeSpan.FromMilliseconds(900) };
@@ -195,13 +196,27 @@ public partial class MainWindow : Window
 
     // v3.3.3 风速条冻结（计划 1.5）：live 时每帧写快照，中途断开/暂停后一律显示这份最后的数值
     private bool _speedFlowSnapshotValid;      // 是否已经有可冻结的实时快照
-    private int _speedFlowPresetDuty;          // 最后一帧在线的预设风速
+    private int? _presetTargetDuty;            // 预设条的基础目标（计划 1.3）；null = 还没有过目标
     private int _speedFlowActualDuty;          // 最后一帧在线的实际风速
     private int? _speedFlowActualRpm;          // 最后一帧在线的转速
+
+    // 智能条的目标值（计划 1.3）：在线由 ApplySmartControlAsync 写本拍 decision.Duty；
+    // 离线/暂停由独立的预览引擎干跑，只取 Duty，不改变在线 ramp、不写学习偏移、不发 #DUTY。
+    private int? _smartTargetDuty;
+    private bool _smartPreviewActive;          // 正在离线/暂停干跑
+    private bool _smartPreviewSeeded;          // 预览引擎已按 _smartTargetDuty 续算过
 
     // 预设滑杆的“用户自己动过”标记：_manualPresetSyncPending 在启动时也会被置上（待对账），
     // 不能拿它当编辑中的依据，否则从未连接时会显示“预设 0%”而不是“预设 --”（评审 finding 1）。
     private bool _presetDutyUserEdit;
+
+    // v3.3.5：断开时冻结最后一次在线的基础段标签。断开/暂停后的模式行要“保留连接时的状态”，
+    // 没有电脑基础记录（基础是设备按键改的、PC 从没下发过）时用它点亮，避免整段熄灭。
+    private string? _offlineBaseTag;
+
+    // v3.3.5（计划 1.3）：最后一帧在线的基础，只在内存里。断开/暂停且电脑记忆 _computerBase 为空
+    // （普通会话 PC 没下发过任何基础命令）时，用它继续按离线算式算预设/智能目标，与在线同规则。
+    private PresetBaseRef? _lastLiveBaseRef;
 
     /// <summary>
     /// 电脑最后一条成功下发的基础（槽位/挡位/手动基准）。重连对账时用它覆盖设备的离线改动；
@@ -277,6 +292,20 @@ public partial class MainWindow : Window
               state.GearNumber == GearNumber &&
               (GearNumber > 0 || Duty < 0 || state.ManualDuty == Duty)
             : !state.IsManual && state.SlotNumber == SlotNumber;
+    }
+
+    /// <summary>
+    /// 两条风速条解析“基础目标”时的统一输入（计划 1.3）：设备帧与电脑记忆都折叠成这一种形状。
+    /// Duty 对 Manual/Gear 是固定风速；-1 表示“只切了手动、风速未知”（#MODE M，视为无值）。
+    /// </summary>
+    private readonly record struct PresetBaseRef(bool Manual, int SlotNumber, int GearNumber, int Duty)
+    {
+        public static PresetBaseRef FromState(CoolerDeviceState state) => state.IsManual
+            ? new PresetBaseRef(true, 0, state.GearNumber, state.ManualDuty)
+            : new PresetBaseRef(false, state.SlotNumber, 0, 0);
+
+        public static PresetBaseRef FromComputerBase(ComputerBase value) =>
+            new PresetBaseRef(value.Manual, value.SlotNumber, value.GearNumber, value.Duty);
     }
 
     /// <summary>
@@ -1236,6 +1265,10 @@ public partial class MainWindow : Window
             FooterStatusText.Text = $"{reading.Timestamp:HH:mm:ss} · {reading.ActiveSourceName} · {cpuPart} / {gpuPart} ({pushTag})";
         }
 
+        // 计划 1.3：温度采样是两条风速条目标值的唯一驱动（离线/暂停也在采样），
+        // 放在 UpdateSpeedBars（经 UpdateSmartUi）之前，并保证 5Hz 的 #STATE/#RPM 不重复步进智能干跑。
+        UpdateSmartTargetPreview();
+
         UpdateCurvePageLive();
         UpdateSmartUi();
     }
@@ -1258,6 +1291,8 @@ public partial class MainWindow : Window
                 PortComboBox.IsEnabled = false;
                 _probePending = true;
                 _lastAutoSlotsCommand = null;
+                // 新连接：清掉断开时冻结的基础段标签，避免“断开→重连→暂停”时旧标签压过仍在推送的设备帧
+                _offlineBaseTag = null;
                 // 新连接：设备重连后会清掉智能、时间表接管和校准，收到首帧 #STATE 时按开关和时间表对账
                 _deviceSessionReconciled = false;
                 _baseDutyDragging = false;
@@ -1301,6 +1336,13 @@ public partial class MainWindow : Window
                 ConnectButton.Style = (Style)FindResource("PrimaryButtonStyle");
                 ConnectButton.IsEnabled = true;
                 PortComboBox.IsEnabled = true;
+                // v3.3.5：冻结最后一次在线的基础段标签，断开后模式行保留连接时的状态（变暗）。
+                // 只在还有设备帧时写：启动/反复 UpdateConnectionUi(Disconnected) 不覆盖上一次的有效冻结值。
+                if (_deviceState is { } frozenState)
+                {
+                    _offlineBaseTag = GetBaseTag(frozenState);
+                }
+
                 _deviceState = null;
                 _previousDeviceFrame = null;
                 _isEnhanced = false;
@@ -1317,6 +1359,9 @@ public partial class MainWindow : Window
 
                 _lastSmartSentDuty = null;
                 _lastSmartDecision = null;
+                // 跨会话不保留智能目标（评审 finding 5）：重连后首个采样前应显示实际值，而不是旧目标
+                _smartTargetDuty = null;
+                StopSmartPreview();
                 _baseDutyDragging = false;
                 _smartEngine.Reset();
                 ResetDeviceSmartResend();
@@ -1445,13 +1490,16 @@ public partial class MainWindow : Window
             // 否则冻结会被 5Hz 的帧冲掉（计划 1.5，坑 #5）
             if (IsSpeedFlowLive)
             {
+                // 计划 1.3：记下最后一帧在线基础，断开/暂停且电脑记忆为空时离线照样能算目标
+                _lastLiveBaseRef = PresetBaseRef.FromState(state);
+
                 // 本地改过、还没和设备对过账的值（v3.3.2 离线高级调控）：不要被设备旧值盖掉
                 if (!_manualPresetSyncPending &&
                     !_baseDutyDragging &&
                     DateTime.Now >= _dutyLocalEditUntil &&
                     !_dutyDebounceTimer.IsEnabled)
                 {
-                    SetBaseDutySliderValue(ResolveBaseDutyForDisplay());
+                    SetBaseDutySliderValue(ResolvePresetDutyForSlider());
                 }
 
                 DutyValueText.Text = $"实际 {state.Duty}%";
@@ -2207,12 +2255,11 @@ public partial class MainWindow : Window
         // 暂停推送时设备仍每 200ms 发 #RPM，界面数值只在实时状态更新（计划 1.5，坑 #5）
         if (IsSpeedFlowLive)
         {
-            SmartSpeedBar.Value = duty;
             DutyValueText.Text = $"实际 {duty}%";
             SetRpmDisplays(duty, convertedRpm);
             if (!_baseDutyDragging && DateTime.Now >= _dutyLocalEditUntil && !_dutyDebounceTimer.IsEnabled)
             {
-                SetBaseDutySliderValue(ResolveBaseDutyForDisplay());
+                SetBaseDutySliderValue(ResolvePresetDutyForSlider());
             }
         }
 
@@ -2431,49 +2478,117 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 预设风速条要显示的数值：接管中取该时段目标，否则是配置里的基础
-    /// （槽位按当前温度的曲线，挡位和手动取固定风速）；没有有效温度时槽位退回设备实际输出。
+    /// 当前基础身份（计划 1.3）：实时看设备帧；暂停/断开看电脑记忆 _computerBase（电脑记忆为空时
+    /// 退回最后一帧设备状态）；都没有（从未连接、无任何基础记录）返回 null。
     /// </summary>
-    private int ResolveBaseDutyForDisplay()
+    private PresetBaseRef? ResolveBaseRef()
     {
-        if (_deviceState is not { } state)
+        if (IsSpeedFlowLive && _deviceState is { } liveState)
         {
-            return 0;
+            return PresetBaseRef.FromState(liveState);
+        }
+
+        if (_computerBase is { } recorded)
+        {
+            return PresetBaseRef.FromComputerBase(recorded);
+        }
+
+        // 电脑记忆为空（普通会话 PC 从没下发过基础）：用最后一帧在线基础，保证断开后与在线同规则
+        if (_lastLiveBaseRef is { } lastLive)
+        {
+            return lastLive;
+        }
+
+        if (_deviceState is { } cached)
+        {
+            return PresetBaseRef.FromState(cached);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 预设风速条要显示的基础目标（计划 1.3）：算不出（没有温度 / 曲线不可得 / 无记录）时返回 null，
+    /// 调用方保持最后一次显示值（_presetTargetDuty），再没有就显示 “--” / 0。
+    /// 接管中该时段目标优先（槽位按曲线、挡位按挡位表）；离线/暂停与在线同一算式，只是数据来自电脑记忆。
+    /// </summary>
+    private int? ResolvePresetTarget()
+    {
+        PresetBaseRef? resolvedRef = ResolveBaseRef();
+        if (resolvedRef is not { } baseRef)
+        {
+            return null;
         }
 
         ScheduleEntry? target = IsScheduleTakeoverActive ? _scheduleOccurrence?.Entry : null;
-        if (target is null && state.IsManual && state.GearNumber > 0)
-        {
-            // 基础来自挡位：预设直接取挡位表里的风速，和温度无关
-            GearProfile? presetGear = _library.Gears.FirstOrDefault(g => g.No == state.GearNumber);
-            return presetGear?.DutyPercent ?? state.ManualDuty;
-        }
-
-        float? temperature = GetCurveTemperature();
-        if (temperature.HasValue)
-        {
-            return ResolveBaseDuty(temperature.Value, state, target);
-        }
-
+        ScheduleTargetKind? targetKind = null;
+        int targetNumber = 0;
         if (target is not null &&
-            ScheduleTarget.TryParse(target.Target, out ScheduleTargetKind kind, out int number) &&
-            kind == ScheduleTargetKind.Gear &&
-            _library.Gears.FirstOrDefault(g => g.No == number) is { } targetGear)
+            ScheduleTarget.TryParse(target.Target, out ScheduleTargetKind kind, out int number))
         {
-            return targetGear.DutyPercent;
+            targetKind = kind;
+            targetNumber = number;
         }
 
-        if (state.IsManual)
+        if (targetKind == ScheduleTargetKind.Gear)
         {
-            // 预设是配置里的值：基础来自挡位时取挡位表里的风速（设备可能还没回显新值）
-            GearProfile? presetGear = state.GearNumber > 0
-                ? _library.Gears.FirstOrDefault(g => g.No == state.GearNumber)
-                : null;
-            return presetGear?.DutyPercent ?? state.ManualDuty;
+            // 时段目标是挡位：固定风速，与温度无关；挡位被删时保持最后值
+            return _library.Gears.FirstOrDefault(g => g.No == targetNumber)?.DutyPercent;
         }
 
-        return state.Duty;
+        if (targetKind is null && baseRef.Manual && baseRef.GearNumber > 0)
+        {
+            // 基础来自挡位：预设取挡位表里的风速，和温度无关（挡位被删时退回记录值）
+            return _library.Gears.FirstOrDefault(g => g.No == baseRef.GearNumber)?.DutyPercent
+                   ?? (baseRef.Duty >= 0 ? baseRef.Duty : null);
+        }
+
+        if (targetKind is null && baseRef.Manual)
+        {
+            return ResolveManualPresetDuty(baseRef);
+        }
+
+        // 槽位（接管目标或基础）：按当前温度取曲线。优先用设备上报的那份（暂停期间 _deviceState
+        // 仍在刷新，与在线同一份曲线，避免暂停瞬间目标跳变）；没有设备帧才退回本地曲线库。
+        float? temperature = GetCurveTemperature();
+        if (!temperature.HasValue)
+        {
+            return null;
+        }
+
+        int slotNumber = targetKind == ScheduleTargetKind.Slot ? targetNumber : baseRef.SlotNumber;
+        IReadOnlyList<FanCurvePoint>? points = GetSlotPoints(_deviceState, slotNumber);
+        return points is null
+            ? null
+            : FanCurve.RpmToDuty(FanCurve.Evaluate(points, temperature.Value));
     }
+
+    /// <summary>
+    /// 本次会话离线拖动过、但还没对账的手动预设值：只写了 config.json，
+    /// _computerBase 里的 Duty 仍是旧值（评审 finding 2），所以目标与智能基准都要先用它。
+    /// </summary>
+    private int? ResolvePendingManualDuty() =>
+        !IsSpeedFlowLive &&
+        _presetDutyUserEdit &&
+        _manualPresetSyncPending &&
+        _settings.ManualPresetDutyPercent is int pendingDuty
+            ? pendingDuty
+            : null;
+
+    /// <summary>
+    /// 自由手动的基础目标（计划 1.3）：离线拖动只写 config.json、不写 _computerBase，
+    /// 所以会话内动过且仍欠对账时优先用配置里的预设值；其余按记录值。
+    /// #MODE M（Duty=-1）表示“只切手动、风速保持”，重连对账会按 config 预设下发（评审终审 finding 1），
+    /// 所以有保存的预设时它就是最终目标，不能当成“无值”；两者都没有才算无值（停最后值）。
+    /// </summary>
+    private int? ResolveManualPresetDuty(PresetBaseRef baseRef) =>
+        ResolvePendingManualDuty()
+        ?? (baseRef.Duty >= 0
+            ? baseRef.Duty
+            : _settings.ManualPresetDutyPercent ?? _deviceState?.ManualDuty);
+
+    /// <summary>预设滑杆显示值：基础目标；算不出时保持最后一次目标，从未有过目标为 0（计划 1.3）。</summary>
+    private int ResolvePresetDutyForSlider() => ResolvePresetTarget() ?? _presetTargetDuty ?? 0;
 
     /// <summary>
     /// 风速条是否处于“实时”状态（计划 1.5）：已连接、握手通过、有设备状态且没有暂停推送。
@@ -2485,11 +2600,27 @@ public partial class MainWindow : Window
         _deviceState is not null &&
         !_isPaused;
 
-    /// <summary>预设风速条能否拖动：实时接管中与校准期锁定；实时基础不是自由手动时也锁定，离线/暂停仍可编辑（计划 1.4）。</summary>
+    /// <summary>
+    /// 预设风速条能否拖动（v3.3.5：与在线同一规则）：接管中（含断开/暂停保留的接管记忆）与校准期锁定；
+    /// 其余情况只有基础是自由手动才允许。离线/暂停没有设备帧时按电脑记忆的基础判断，
+    /// 没有任何基础记录（刚启动、从未连接）时允许先把预设设好。
+    /// </summary>
     private bool CanDragPresetDuty() =>
-        !IsLiveScheduleTakeover &&
+        !IsScheduleTakeoverActive &&
         !_noiseCalibrationRunning &&
-        (!IsSpeedFlowLive || _deviceState is { IsManual: true, GearNumber: 0 });
+        IsPresetDutyEditableBase();
+
+    /// <summary>当前基础是否自由手动：与预设目标用同一份解析（实时设备帧 / 电脑记忆 / 最后一帧在线）。</summary>
+    private bool IsPresetDutyEditableBase()
+    {
+        if (IsSpeedFlowLive && _deviceState is { } state)
+        {
+            return state.IsManual && state.GearNumber == 0;
+        }
+
+        // 离线/暂停与在线同规则：解不出基础（从未连接、无任何记录）时允许先把预设设好
+        return ResolveBaseRef() is not { } baseRef || (baseRef.Manual && baseRef.GearNumber == 0);
+    }
 
     /// <summary>预设风速的文字读数；hasValue=false 时统一显示 “--”。</summary>
     private void SetPresetDisplay(int duty, bool hasValue)
@@ -2508,9 +2639,9 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 两条风速条（计划 1.4 / 1.5）：预设条显示配置里定的风速，智能风速条显示设备的实际输出；
-    /// 智能条是否展开只看智能开关，离线/暂停照常显示（校准期保持隐藏）。
-    /// 数值三级解析：实时帧 → 冻结快照 → 从未连接（0 / “--”）；用户拖动优先于冻结值。
+    /// 两条风速条（计划 1.3 / 1.4）：预设条显示“基础目标”，智能条显示“智能目标”；
+    /// “实际 xx%”、右上 FAN 与托盘仍是设备实际输出（离线/暂停冻结在最后一帧）。
+    /// 智能条是否展开只看智能开关，离线/暂停照常显示（校准期保持隐藏）；用户拖动优先于目标值。
     /// </summary>
     private void UpdateSpeedBars()
     {
@@ -2532,24 +2663,16 @@ public partial class MainWindow : Window
         bool localPresetEdit = presetEditInFlight ||
                                (_presetDutyUserEdit && (!live || _manualPresetSyncPending));
 
-        // 预设值：实时取配置值；离线/暂停用最后一帧快照；从未连接为 0 / “--”
-        int presetDuty;
-        bool hasPresetDuty;
-        if (live)
+        // 预设条 = 基础目标（在线/离线同一算式）：解析出目标才更新“最后一次显示值”，
+        // 没有温度/曲线不可得时停在最后值；从未连接且没有任何基础记录时显示 0 / “--”。
+        int? resolvedPresetTarget = ResolvePresetTarget();
+        if (resolvedPresetTarget.HasValue)
         {
-            presetDuty = ResolveBaseDutyForDisplay();
-            hasPresetDuty = true;
+            _presetTargetDuty = resolvedPresetTarget;
         }
-        else if (_speedFlowSnapshotValid)
-        {
-            presetDuty = _speedFlowPresetDuty;
-            hasPresetDuty = true;
-        }
-        else
-        {
-            presetDuty = 0;
-            hasPresetDuty = false;
-        }
+
+        int? presetTarget = resolvedPresetTarget ?? _presetTargetDuty;
+        int presetDuty = presetTarget ?? 0;
 
         if (localPresetEdit)
         {
@@ -2559,16 +2682,16 @@ public partial class MainWindow : Window
         else
         {
             SetBaseDutySliderValue(presetDuty);
-            SetPresetDisplay(presetDuty, hasPresetDuty);
+            SetPresetDisplay(presetDuty, presetTarget.HasValue);
         }
 
-        // 实时且不需要用户值占优：本地编辑已经结束，清掉标记，之后按设备值显示
+        // 实时且不需要用户值占优：本地编辑已经结束，清掉标记，之后按目标显示
         if (live && !localPresetEdit)
         {
             _presetDutyUserEdit = false;
         }
 
-        // 智能风速行的百分比、滑条和转速必须来自同一份设备实际值：
+        // 智能风速行的百分比、RPM 必须来自同一份设备实际值（不是目标值）：
         // 实时优先 _actualDutyCycle/_actualRpm（#RPM 可能比 #STATE 新），没有实际值时才退回 #STATE；
         // 冻结态用快照；从未连接不显示数值。
         int? actualDutyForDisplay;
@@ -2599,15 +2722,11 @@ public partial class MainWindow : Window
         }
 
         // 快照只在实时帧里写；冻结期间 #STATE/#RPM 继续到来也不会改这份值
-        if (live)
+        if (live && actualDutyForDisplay.HasValue)
         {
-            _speedFlowPresetDuty = presetDuty;
-            if (actualDutyForDisplay.HasValue)
-            {
-                _speedFlowActualDuty = actualDutyForDisplay.Value;
-                _speedFlowActualRpm = actualRpm;
-                _speedFlowSnapshotValid = true;
-            }
+            _speedFlowActualDuty = actualDutyForDisplay.Value;
+            _speedFlowActualRpm = actualRpm;
+            _speedFlowSnapshotValid = true;
         }
 
         int actualDuty = actualDutyForDisplay ?? 0;
@@ -2621,14 +2740,24 @@ public partial class MainWindow : Window
 
         BaseDutySlider.IsEnabled = CanDragPresetDuty();
 
-        // 智能条展开只看智能开关（计划 1.4）：校准期照旧隐藏
+        // 智能条 = 智能目标（计划 1.3）：在线是本拍 decision.Duty，离线/暂停是干跑值；
+        // 还没有目标时（从未连接 / 等第一拍）退回实际值，再没有就是 0。
         bool smartVisible = IsAutoSegmentLit && (state is null || state.Calibration == 0);
-        SmartSpeedBar.Value = actualDuty;
+        if (!smartVisible)
+        {
+            // 智能关 / 本时段强制关：停掉干跑并复位预览引擎（不影响在线 ramp）
+            StopSmartPreview();
+        }
+
+        int smartTargetDuty = _smartTargetDuty ?? actualDutyForDisplay ?? 0;
+        SmartSpeedBar.Value = smartTargetDuty;
         SmartSpeedBar.IsSmartActive = smartVisible;
         SmartSpeedBar.IsAnimationEnabled = _settings.SmartSpeedAnimation && IsMainWindowOpen;
         UpdateSmartSpeedRow(smartVisible);
 
-        // 降饱和只在“曾经实时、现在不是”时生效；启动从未连接不降饱和
+        // 离线/暂停/从未连接：两条条画纯色、无流动（计划 1.4）；
+        // 降饱和仍只在“曾经实时、现在不是”时生效，从未连接不降饱和。
+        FlowingGradientAnimation.IsSuspended = !live;
         FlowingGradientAnimation.IsDimmed = _speedFlowSnapshotValid && !live;
     }
 
@@ -2962,9 +3091,7 @@ public partial class MainWindow : Window
                     ? ModeTagGear + recorded.GearNumber.ToString(CultureInfo.InvariantCulture)
                     : ModeTagManual)
                 : ModeTagSlot + recorded.SlotNumber.ToString(CultureInfo.InvariantCulture)
-            : _deviceState is { } state
-                ? GetBaseTag(state)
-                : null;
+            : _offlineBaseTag ?? (_deviceState is { } state ? GetBaseTag(state) : null);
 
     /// <summary>时间表目标对应模式行里的哪一段。</summary>
     private static string? GetTakeoverTargetTag(ScheduleEntry entry)
@@ -3225,6 +3352,8 @@ public partial class MainWindow : Window
     private void RecordPendingBase(ComputerBase record, string description, string source)
     {
         SetComputerBase(record);
+        // 计划 1.3：离线/暂停点基础段后，预设条/智能条按新的电脑记忆立即重算目标，不等下一次采样
+        UpdateSpeedBars();
         AppendLog(
             LogLevel.Info,
             $"{source}：{description}已记为待应用，连接或恢复推送后下发（{record.Command}）");
@@ -3235,15 +3364,12 @@ public partial class MainWindow : Window
     private bool IsScheduleTakeoverActive => _scheduleOccurrence is not null;
 
     /// <summary>
-    /// 实时的接管（计划 1.4）：已连接 + 握手通过 + 非暂停 + 接管中。
-    /// 离线/暂停时接管只是电脑侧的记忆，不应把基础编辑锁死，只有实时的接管才拦截。
+    /// 接管中锁定基础：点基础段、拖基准风速条、应用挡位都不生效，只提示。
+    /// v3.3.5：与在线一致——断开/暂停保留的接管记忆同样锁定（整行已变暗），只是命令记为待应用。
     /// </summary>
-    private bool IsLiveScheduleTakeover => IsScheduleTakeoverActive && IsSpeedFlowLive;
-
-    /// <summary>接管中锁定基础：点基础段、拖基准风速条、应用挡位都不生效，只提示。只在实时接管时拦。</summary>
     private bool BlockBaseChangeByTakeover()
     {
-        if (!IsLiveScheduleTakeover)
+        if (!IsScheduleTakeoverActive)
         {
             return false;
         }
@@ -3591,6 +3717,8 @@ public partial class MainWindow : Window
         if (globalChanged)
         {
             Smart.Enabled = enabled;
+            // 开关切换后旧目标没有本拍决策作依据（评审 finding 5）：清掉，先按实际值显示
+            _smartTargetDuty = null;
             SaveLibraryLight();
             AppendLog(
                 LogLevel.Info,
@@ -6807,6 +6935,100 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// 离线/暂停干跑用（计划 1.3）：基础身份改从 <see cref="PresetBaseRef"/> 解析
+    /// （Slot→s:n、Gear→g:n、Manual→manual），与在线 ResolveSmartBaseKey 同一套键。
+    /// </summary>
+    private string? ResolveSmartBaseKey(ScheduleEntry? target, PresetBaseRef baseRef)
+    {
+        if (target is not null &&
+            ScheduleTarget.TryParse(target.Target, out ScheduleTargetKind kind, out int number))
+        {
+            return kind == ScheduleTargetKind.Slot
+                ? _library.GetSlotBaseKey(number)
+                : _library.GetGearBaseKey(number);
+        }
+
+        if (baseRef.Manual)
+        {
+            return baseRef.GearNumber > 0
+                ? _library.GetGearBaseKey(baseRef.GearNumber)
+                : SmartBaseKey.Manual;
+        }
+
+        return _library.GetSlotBaseKey(baseRef.SlotNumber);
+    }
+
+    /// <summary>
+    /// 停掉离线/暂停的智能干跑并复位预览引擎（不影响在线 _smartEngine 的样本与 ramp）。
+    /// </summary>
+    private void StopSmartPreview()
+    {
+        if (!_smartPreviewActive && !_smartPreviewSeeded)
+        {
+            return;
+        }
+
+        _smartPreviewActive = false;
+        _smartPreviewSeeded = false;
+        _previewEngine.Reset();
+    }
+
+    /// <summary>
+    /// 智能条目标值的离线/暂停干跑（计划 1.3）：只在温度采样回调里每拍调用一次，保证 5Hz 的
+    /// #STATE/#RPM 不会重复步进。用独立引擎，只取 Duty——不写学习偏移、不发 #DUTY、
+    /// 不碰在线 _smartEngine；没有温度或没有基础时直接 return，保持最后显示值。
+    /// </summary>
+    private void UpdateSmartTargetPreview()
+    {
+        if (IsSpeedFlowLive)
+        {
+            // 在线由 ApplySmartControlAsync 写 _smartTargetDuty；回到在线就结束干跑会话
+            StopSmartPreview();
+            return;
+        }
+
+        if (!IsAutoSegmentLit)
+        {
+            StopSmartPreview();
+            return;
+        }
+
+        float? temperature = GetCurveTemperature();
+        PresetBaseRef? baseRef = ResolveBaseRef();
+        if (!temperature.HasValue || baseRef is not { } resolvedBase)
+        {
+            return;
+        }
+
+        ScheduleEntry? target = IsScheduleTakeoverActive ? _scheduleOccurrence?.Entry : null;
+        string? baseKey = ResolveSmartBaseKey(target, resolvedBase);
+        SmartControlSettings settings = _library.BuildEffectiveSmart(baseKey);
+        // 暂停时 _deviceState 仍在刷新：槽位优先用它上报的曲线、手动用它当前风速，与在线同一份；
+        // 断开后为 null，槽位走 _library。基础风速未知时保持最后值，不能按 0% 算（评审 finding 1/4）。
+        int? resolvedBaseDuty = ResolveBaseDuty(temperature.Value, resolvedBase, target, _deviceState);
+        if (resolvedBaseDuty is not int baseDuty)
+        {
+            return;
+        }
+
+        if (!_smartPreviewActive)
+        {
+            _previewEngine.Reset();
+            _smartPreviewActive = true;
+        }
+
+        if (!_smartPreviewSeeded)
+        {
+            // 进入干跑首拍：从最后显示值（没有就从基础目标）续算，第一拍只受一个采样周期的限额约束
+            _previewEngine.ResumeFrom(_smartTargetDuty ?? baseDuty, SamplePeriodSeconds);
+            _smartPreviewSeeded = true;
+        }
+
+        SmartDecision decision = _previewEngine.Evaluate(settings, temperature, baseDuty, DateTime.Now, _noiseProfile);
+        _smartTargetDuty = decision.Duty;   // 只取 Duty；NextLearningOffsetPercent 不写回
+    }
+
+    /// <summary>
     /// 重建“基础覆盖”下拉框：所有槽位（按位置各自独立）、所有挡位（按稳定 Id）、手动。
     /// 只有槽位/挡位/曲线名称变化时才重建，避免每次状态帧刷新打断正在编辑的下拉框。
     /// </summary>
@@ -7303,7 +7525,9 @@ public partial class MainWindow : Window
         }
 
         _baseDutyDragging = false;
-        if (_deviceState is { SmartOn: true } state)
+        // 只有实时才走在线续算；暂停/断开时 _deviceState 可能还在且残留 SmartOn，
+        // 不能拿它改在线引擎的 ramp——离线只保存预设，交给干跑/恢复后的对账（计划 1.3）。
+        if (IsSpeedFlowLive && _deviceState is { SmartOn: true } state)
         {
             _lastSmartSentDuty = null;
             _smartEngine.ResumeFrom(state.Duty, SamplePeriodSeconds);
@@ -7359,6 +7583,8 @@ public partial class MainWindow : Window
             ? draggedBase
             : ResolveBaseDuty(temperatureC.Value, state, periodEntry);
         SmartDecision decision = _smartEngine.Evaluate(settings, temperatureC, baseDuty, DateTime.Now, _noiseProfile);
+        // 智能条显示本拍目标（计划 1.3）：爬升/限速瞬间可与设备实际输出不同
+        _smartTargetDuty = decision.Duty;
 
         // 学习偏移写回当前基础的身份，不写全局策略、也不跨基础搬
         if (Math.Abs(decision.NextLearningOffsetPercent - settings.LearningOffsetPercent) >= 0.01)
@@ -7384,11 +7610,24 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 智能调节的基准值：槽位取曲线在当前温度下的值，挡位和手动取设备上报的固定风速；
+    /// 智能调节的基准值：槽位取曲线在当前温度下的值，挡位和手动取固定风速；
     /// 时间表接管中取该时段的目标（槽位目标按曲线，挡位目标按挡位风速）。
     /// 风速条和智能页也用这个方法，保证三处看到的基准一致。
     /// </summary>
-    private int ResolveBaseDuty(float temperatureC, CoolerDeviceState state, ScheduleEntry? takeoverTarget)
+    private int ResolveBaseDuty(float temperatureC, CoolerDeviceState state, ScheduleEntry? takeoverTarget) =>
+        ResolveBaseDuty(temperatureC, PresetBaseRef.FromState(state), takeoverTarget, state) ?? state.Duty;
+
+    /// <summary>
+    /// 基础目标的基准值（计划 1.3）：同一算式供在线与离线/暂停干跑共用。
+    /// 槽位曲线优先用 deviceState 上报的那份，没有就退回 _library；挡位优先挡位表，手动用记录值。
+    /// 返回 null 表示“这一刻基础风速未知”（#MODE M 且无预设、槽位曲线缺失），
+    /// 调用方必须保持最后值，不能按 0% 算（评审 finding 1）。
+    /// </summary>
+    private int? ResolveBaseDuty(
+        float temperatureC,
+        PresetBaseRef baseRef,
+        ScheduleEntry? takeoverTarget,
+        CoolerDeviceState? deviceState)
     {
         int slot = 0;
         int? fixedDuty = null;
@@ -7404,13 +7643,27 @@ public partial class MainWindow : Window
                 fixedDuty = targetGear.DutyPercent;
             }
         }
-        else if (state.IsManual)
+        else if (baseRef.Manual)
         {
-            fixedDuty = state.ManualDuty;
+            if (baseRef.GearNumber > 0)
+            {
+                // 挡位基础优先挡位表，挡位被删时退回记录值
+                fixedDuty = _library.Gears.FirstOrDefault(g => g.No == baseRef.GearNumber)?.DutyPercent
+                            ?? (baseRef.Duty >= 0 ? baseRef.Duty : null);
+            }
+            else
+            {
+                // 先看本次会话离线拖动但未对账的预设（_computerBase 里还是旧值），再看记录值；
+                // #MODE M（Duty=-1）优先用保存的预设（重连对账按它下发），没有预设才用设备当前手动风速。
+                fixedDuty = ResolvePendingManualDuty()
+                            ?? (baseRef.Duty >= 0
+                                ? baseRef.Duty
+                                : _settings.ManualPresetDutyPercent ?? deviceState?.ManualDuty);
+            }
         }
         else
         {
-            slot = state.SlotNumber;
+            slot = baseRef.SlotNumber;
         }
 
         if (fixedDuty.HasValue)
@@ -7418,10 +7671,14 @@ public partial class MainWindow : Window
             return fixedDuty.Value;
         }
 
-        IReadOnlyList<FanCurvePoint>? points = GetSlotPoints(state, slot);
-        return points is null
-            ? state.Duty
-            : FanCurve.RpmToDuty(FanCurve.Evaluate(points, temperatureC));
+        IReadOnlyList<FanCurvePoint>? points = GetSlotPoints(deviceState, slot);
+        if (points is null)
+        {
+            // 没有设备帧、也没有可用曲线：基础风速未知，交给调用方保持最后值，不能按 0% 算
+            return deviceState?.Duty;
+        }
+
+        return FanCurve.RpmToDuty(FanCurve.Evaluate(points, temperatureC));
     }
 
     /// <summary>槽位的曲线点：优先用设备上报的那份（设备实际按它出风），没有再退回本地曲线库。</summary>
@@ -10019,11 +10276,25 @@ public partial class MainWindow : Window
         // 顶部状态条和托盘悬停共用同一个“基础 + 附加”拼法：状态条用完整写法，托盘用 OLED 式紧凑写法
         string? modeName = _deviceState is { } state ? DescribeControlState(state, compact: true) : null;
 
+        // 计划 1.3：托盘百分比/转速与窗口内“实际 xx%”一致——实时跟设备，断开/暂停冻结在最后一帧。
+        // 暂停期间 #STATE/#RPM 仍在刷新 _actualDutyCycle/_actualRpm，不能直接读它们，否则托盘会继续跳。
+        // 但“已连接、握手还没出首帧 / 固件被拒”不能沿用上一会话快照：那时窗口内是“实际 --”，
+        // 托盘也必须回到 TrayIconService 的默认图标 + 绿点（评审 finding 3）。
+        bool live = IsSpeedFlowLive;
+        bool freeze = !live && _speedFlowSnapshotValid &&
+                      (_serialClient.State != ConnectionState.Connected || _isPaused);
+        int? trayDuty = live
+            ? _actualDutyCycle
+            : (freeze ? _speedFlowActualDuty : _actualDutyCycle);
+        int? trayRpm = live
+            ? _actualRpm
+            : (freeze ? _speedFlowActualRpm : _actualRpm);
+
         _trayService.UpdateState(
             _lastCpuTemp,
             _lastGpuTemp,
-            _actualDutyCycle,
-            _actualRpm,
+            trayDuty,
+            trayRpm,
             _serialClient.State,
             _serialClient.ActivePortName,
             modeName,

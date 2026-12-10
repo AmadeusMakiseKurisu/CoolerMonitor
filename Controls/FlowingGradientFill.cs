@@ -8,11 +8,14 @@ namespace CoolerMonitor.Controls;
 /// 最小化 / 收托盘由各部件自行按窗口状态挂起，不需要额外调整这里。
 /// <see cref="IsDimmed"/> 是离线 / 暂停时的“冻结 + 降饱和”总标记（计划 1.5）：
 /// 置真后两条风速条都停止动效并按 S×0.12、L×0.70 取色。
+/// <see cref="IsSuspended"/> 是更早的“纯色”总标记（计划 1.4）：置真后两条风速条画固定相位的纯色、
+/// 不订阅渲染事件，与降饱和正交——离线 / 暂停 / 从未连接都置真。
 /// </summary>
 public static class FlowingGradientAnimation
 {
     private static bool _isEnabled = true;
     private static bool _isDimmed;
+    private static bool _isSuspended;
 
     /// <summary>true 时所有可见的流动填充持续流动；false 时全部停在静止渐变上。</summary>
     public static bool IsEnabled
@@ -49,6 +52,27 @@ public static class FlowingGradientAnimation
     public static event EventHandler? IsEnabledChanged;
 
     public static event EventHandler? IsDimmedChanged;
+
+    /// <summary>
+    /// true 时两条风速条都画纯色、不流动（离线 / 暂停 / 从未连接，计划 1.4）。
+    /// 与 <see cref="IsDimmed"/> 正交：suspend 决定纯色 + 停动效，dim 决定取色是否降饱和。
+    /// </summary>
+    public static bool IsSuspended
+    {
+        get => _isSuspended;
+        set
+        {
+            if (_isSuspended == value)
+            {
+                return;
+            }
+
+            _isSuspended = value;
+            IsSuspendedChanged?.Invoke(null, EventArgs.Empty);
+        }
+    }
+
+    public static event EventHandler? IsSuspendedChanged;
 }
 
 /// <summary>
@@ -207,6 +231,7 @@ public sealed class FlowingGradientFill : FrameworkElement
             percent,
             _isAnimating ? SpeedFlowPalette.NowSeconds : _lastNowSeconds,
             FlowingGradientAnimation.IsDimmed,
+            FlowingGradientAnimation.IsSuspended,
             ShowLines && _isAnimating,
             1.0,
             FillOpacity,
@@ -232,6 +257,8 @@ public sealed class FlowingGradientFill : FrameworkElement
         FlowingGradientAnimation.IsEnabledChanged += OnGlobalAnimationChanged;
         FlowingGradientAnimation.IsDimmedChanged -= OnDimChanged;
         FlowingGradientAnimation.IsDimmedChanged += OnDimChanged;
+        FlowingGradientAnimation.IsSuspendedChanged -= OnSuspendedChanged;
+        FlowingGradientAnimation.IsSuspendedChanged += OnSuspendedChanged;
         UpdateAnimationSubscription();
     }
 
@@ -239,6 +266,7 @@ public sealed class FlowingGradientFill : FrameworkElement
     {
         FlowingGradientAnimation.IsEnabledChanged -= OnGlobalAnimationChanged;
         FlowingGradientAnimation.IsDimmedChanged -= OnDimChanged;
+        FlowingGradientAnimation.IsSuspendedChanged -= OnSuspendedChanged;
         DetachWindow();
         UpdateAnimationSubscription();
     }
@@ -277,6 +305,13 @@ public sealed class FlowingGradientFill : FrameworkElement
         InvalidateVisual();
     }
 
+    private void OnSuspendedChanged(object? sender, EventArgs e)
+    {
+        // 纯色 / 流动切换也只改绘制方式，值没变也要重绘一帧
+        UpdateAnimationSubscription();
+        InvalidateVisual();
+    }
+
     private static void OnAnimationSettingChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         ((FlowingGradientFill)d).UpdateAnimationSubscription();
@@ -287,7 +322,8 @@ public sealed class FlowingGradientFill : FrameworkElement
         Window? owner = _window ?? Window.GetWindow(this);
         bool windowReady = owner is null || (owner.IsVisible && owner.WindowState != WindowState.Minimized);
         bool shouldAnimate = IsLoaded && IsVisible && IsAnimationEnabled
-            && FlowingGradientAnimation.IsEnabled && !FlowingGradientAnimation.IsDimmed && windowReady;
+            && FlowingGradientAnimation.IsEnabled && !FlowingGradientAnimation.IsDimmed
+            && !FlowingGradientAnimation.IsSuspended && windowReady;
 
         if (shouldAnimate == _isAnimating)
         {

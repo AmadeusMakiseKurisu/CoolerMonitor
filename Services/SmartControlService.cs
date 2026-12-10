@@ -20,7 +20,15 @@ public sealed class SmartControlEngine
         _lastOutput = null;
     }
 
-    /// <summary>只清升降速率基准，保留尖峰过滤样本（改目标/策略/速率时用）。</summary>
+    /// <summary>
+    /// 新建一个独立实例，专供离线 / 暂停的“干跑”（计划 1.3）：不共享在线实例的尖峰过滤样本、
+    /// 学习偏移与升降速基准；算出的 Duty 只用来显示智能条目标，绝不写回学习偏移、不下发 #DUTY。
+    /// </summary>
+    public static SmartControlEngine CreatePreview() => new();
+
+    /// <summary>
+    /// 只清升降速率基准，保留尖峰过滤样本（改目标/策略/速率时用）。
+    /// </summary>
     public void ResetRamp()
     {
         _lastEvaluate = DateTime.MinValue;
@@ -39,6 +47,12 @@ public sealed class SmartControlEngine
         _lastEvaluate = DateTime.Now - TimeSpan.FromSeconds(seconds);
     }
 
+    /// <summary>
+    /// 计算一拍输出：中值过滤 → 死区/策略增益 → 学习偏移 → 升降速限制。
+    /// 在线直控与离线/暂停干跑共用（计划 1.3）：干跑请用独立实例（<see cref="CreatePreview"/>），
+    /// 只取 <see cref="SmartDecision.Duty"/>；NextLearningOffsetPercent 由调用方决定是否写回，
+    /// 本方法不改任何持久化状态，也不会发 #DUTY。
+    /// </summary>
     public SmartDecision Evaluate(
         SmartControlSettings settings,
         float? temperatureC,

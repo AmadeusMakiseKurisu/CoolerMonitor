@@ -22,6 +22,7 @@ internal static class SpeedFlowPalette
 
     // 颜色空间
     public const double Wavelength = 320;               // 一个色相弧的波长（正向段）
+    public const double SolidSampleX = Wavelength / 2;  // 静止纯色的采样点：镜像折返 t=0.5（色相弧中点）
     public const double MirrorPeriod = Wavelength * 2;  // 正向 + 镜像折返 = 640px 空间周期
     public const double CycleSeconds = 6;               // 颜色走完一个整周期的时间
     public const double StopSpacing = 8;                // 色标间距（640 / 8 = 80 段）
@@ -80,6 +81,13 @@ internal static class SpeedFlowPalette
         double lightness = dim ? Lightness * DimLightnessScale : Lightness;
         return HslToRgb(HueStart + span * t, saturation, lightness);
     }
+
+    /// <summary>
+    /// 静止（离线 / 暂停 / 从未连接）时的纯色（计划 1.4）：固定相位 0、在 160px 处取样
+    /// （镜像折返 t=0.5，即该占空比色相弧的中点），只随 duty 变化；dim 时仍按 S×0.12、L×0.70 降饱和。
+    /// </summary>
+    public static Color SolidDutyColor(double duty, bool dim) =>
+        ColorAt(SolidSampleX, 0.0, HueSpan(duty), dim);
 
     /// <summary>曲线角度：2π·x / 60px + 该线的相位差 + 时间项（6 秒一圈）。</summary>
     public static double AngleAt(double x, double angleOffset, double timeAngle) =>
@@ -200,6 +208,7 @@ internal sealed class SpeedFlowPainter
     private const byte LineAlpha = (byte)(SpeedFlowPalette.LineAlpha * 255);
 
     private readonly SpeedFlowBrush _fillBrush = new(255);
+    private readonly SolidColorBrush _solidFill = new(Colors.Transparent);   // 未冻结，suspended 时改 Color
     private readonly LineScene[] _lines = new LineScene[SpeedFlowPalette.LineCount];
     private readonly SolidColorBrush _thumbFill = new(Colors.Transparent);   // 未冻结，每帧改 Color
     private readonly Pen _thumbPen = new(Brushes.Transparent, 2);
@@ -214,7 +223,8 @@ internal sealed class SpeedFlowPainter
 
     /// <summary>
     /// 画一整条：value 为 0–100 的占空比（决定填充长度与色相跨度），
-    /// nowSeconds 决定流动相位；drawLines 为 false 时不画绕行线（降饱和 / 关闭动效时）。
+    /// nowSeconds 决定流动相位；dim 时取色降饱和；suspended 为真时画纯色、相位固定、不画绕行线
+    /// （离线 / 暂停 / 从未连接）；drawLines 为 false 时不画绕行线（关闭动效时）。
     /// </summary>
     public void Paint(
         DrawingContext dc,
@@ -223,6 +233,7 @@ internal sealed class SpeedFlowPainter
         double value,
         double nowSeconds,
         bool dim,
+        bool suspended,
         bool drawLines,
         double lineOpacity,
         double fillOpacity,
@@ -234,10 +245,10 @@ internal sealed class SpeedFlowPainter
         double usable = Math.Max(0.0, width - SpeedFlowPalette.ThumbSize);
         double ratio = Math.Clamp(value, 0.0, 100.0) / 100.0;
         double thumbX = SpeedFlowPalette.ThumbSize / 2.0 + usable * ratio;
-        double flowShift = SpeedFlowPalette.FlowShift(nowSeconds);
+        double flowShift = suspended ? 0.0 : SpeedFlowPalette.FlowShift(nowSeconds);
         double span = SpeedFlowPalette.HueSpan(value);
 
-        bool lines = drawLines && lineOpacity > 0.01 && thumbX - SpeedFlowPalette.LineStartX >= 4.0;
+        bool lines = !suspended && drawLines && lineOpacity > 0.01 && thumbX - SpeedFlowPalette.LineStartX >= 4.0;
         if (lines)
         {
             UpdateLines(thumbX, centerY, width, nowSeconds, span, dim, flowShift);
@@ -254,14 +265,26 @@ internal sealed class SpeedFlowPainter
             SpeedFlowPalette.TrackCornerRadius,
             SpeedFlowPalette.TrackCornerRadius);
 
-        // 填充：渐变覆盖整条（不是从填充末端起铺），宽度只裁剪可见范围
+        // 填充：渐变覆盖整条（不是从填充末端起铺），宽度只裁剪可见范围。
+        // suspended 时改用固定相位的纯色，占空比变化才换色。
         if (thumbX > 0.5)
         {
             double fillWidth = Math.Min(thumbX, width);
-            _fillBrush.Update(span, dim, flowShift);
+            Brush fillBrush;
+            if (suspended)
+            {
+                _solidFill.Color = SpeedFlowPalette.SolidDutyColor(value, dim);
+                fillBrush = _solidFill;
+            }
+            else
+            {
+                _fillBrush.Update(span, dim, flowShift);
+                fillBrush = _fillBrush.Brush;
+            }
+
             dc.PushOpacity(fillOpacity);
             dc.DrawRoundedRectangle(
-                _fillBrush.Brush,
+                fillBrush,
                 null,
                 new Rect(0, trackTop, fillWidth, SpeedFlowPalette.TrackHeight),
                 SpeedFlowPalette.TrackCornerRadius,
@@ -276,8 +299,10 @@ internal sealed class SpeedFlowPainter
             dc.Pop();
         }
 
-        // 滑块填充 = 该位置的流动色
-        _thumbFill.Color = SpeedFlowPalette.ColorAt(thumbX, flowShift, span, dim);
+        // 滑块填充 = 该位置的流动色；suspended 时和填充用同一个纯色
+        _thumbFill.Color = suspended
+            ? SpeedFlowPalette.SolidDutyColor(value, dim)
+            : SpeedFlowPalette.ColorAt(thumbX, flowShift, span, dim);
         if (!ReferenceEquals(_thumbPen.Brush, thumbStrokeBrush))
         {
             _thumbPen.Brush = thumbStrokeBrush;

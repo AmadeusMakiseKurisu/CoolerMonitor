@@ -547,7 +547,7 @@
                                                     <controls:SmartSpeedBar x:Name="SmartSpeedBar"
                                                                             Grid.Column="1"
                                                                             VerticalAlignment="Center"
-                                                                            ToolTip="智能调节的实际输出；填充渐变与缠绕线表示智能正在计算" />
+                                                                            ToolTip="智能目标：在线为本拍计算值，离线/暂停为干跑结果；填充渐变与缠绕线表示智能正在计算" />
                                                     <TextBlock x:Name="DutyValueText"
                                                                Grid.Column="2"
                                                                Text="实际 --"
@@ -578,7 +578,7 @@
                                                        VerticalAlignment="Center"
                                                        HorizontalAlignment="Right"
                                                        Margin="0,0,5,0"
-                                                       ToolTip="配置里定的风速：SLOT 取当前温度下的曲线值，GEAR 和 MANUAL 取固定值，接管中取时段目标" />
+                                                       ToolTip="基础目标：SLOT 取当前温度下的曲线值，GEAR 和 MANUAL 取固定值；离线/暂停按电脑记忆，接管中取时段目标" />
                                             <TextBlock x:Name="PresetRpmText"
                                                        Grid.Column="3"
                                                        Text="--"
@@ -587,7 +587,7 @@
                                                        VerticalAlignment="Center"
                                                        HorizontalAlignment="Right"
                                                        Margin="0,0,6,0"
-                                                       ToolTip="按预设占空比换算的转速，不是实测 tach" />
+                                                       ToolTip="按基础目标换算的转速，不是实测 tach" />
                                         </Grid>
 
                                         <!-- 当前槽位曲线摘要 -->

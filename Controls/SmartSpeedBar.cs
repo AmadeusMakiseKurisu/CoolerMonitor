@@ -8,7 +8,8 @@ namespace CoolerMonitor.Controls;
 /// 只读风速条：轨道 4 像素、末端 14 像素圆点，风格与 FluentSliderStyle 对齐（计划 1.1–1.3）。
 /// 填充是用 <see cref="SpeedFlowPainter"/> 绘制的整条流动渐变（智能条 60% 不透明度），
 /// 智能生效时再叠 3 条按深度分前后段、按 run 分别描边的绕行线。
-/// 只在可见、窗口未最小化、动效开启且未降饱和时订阅渲染事件。
+/// 只在可见、窗口未最小化、动效开启且未降饱和 / 未挂起时订阅渲染事件。
+/// 离线 / 暂停 / 从未连接时（<see cref="FlowingGradientAnimation.IsSuspended"/>）画纯色、无缠绕线。
 /// 画刷、画笔、折点与 run 集合复用，色标原地改色；折线形状每帧变化，StreamGeometry 每帧重写
 /// （WPF 每次 Open 会创建绘制上下文对象，见 SpeedFlowPainter 的说明）。
 /// </summary>
@@ -147,6 +148,7 @@ public sealed class SmartSpeedBar : FrameworkElement
             display,
             now,
             FlowingGradientAnimation.IsDimmed,
+            FlowingGradientAnimation.IsSuspended,
             spiralOpacity > 0.01,
             spiralOpacity,
             SpeedFlowPalette.SmartFillOpacity,
@@ -216,6 +218,8 @@ public sealed class SmartSpeedBar : FrameworkElement
         FlowingGradientAnimation.IsEnabledChanged += OnGlobalAnimationChanged;
         FlowingGradientAnimation.IsDimmedChanged -= OnDimChanged;
         FlowingGradientAnimation.IsDimmedChanged += OnDimChanged;
+        FlowingGradientAnimation.IsSuspendedChanged -= OnSuspendedChanged;
+        FlowingGradientAnimation.IsSuspendedChanged += OnSuspendedChanged;
         UpdateAnimationSubscription();
     }
 
@@ -223,6 +227,7 @@ public sealed class SmartSpeedBar : FrameworkElement
     {
         FlowingGradientAnimation.IsEnabledChanged -= OnGlobalAnimationChanged;
         FlowingGradientAnimation.IsDimmedChanged -= OnDimChanged;
+        FlowingGradientAnimation.IsSuspendedChanged -= OnSuspendedChanged;
         DetachWindow();
         UpdateAnimationSubscription();
     }
@@ -267,6 +272,13 @@ public sealed class SmartSpeedBar : FrameworkElement
         InvalidateVisual();
     }
 
+    private void OnSuspendedChanged(object? sender, EventArgs e)
+    {
+        // 纯色 / 流动切换也只改绘制方式，值没变也要重绘一帧
+        UpdateAnimationSubscription();
+        InvalidateVisual();
+    }
+
     private static void OnSmartActiveChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         ((SmartSpeedBar)d).HandleSmartActiveChanged((bool)e.NewValue);
@@ -296,9 +308,10 @@ public sealed class SmartSpeedBar : FrameworkElement
         }
         else
         {
-            // 不可见 / 被挂起 / 降饱和时先记住一次入场动画，等真正开始渲染时再播放
+            // 不可见 / 被挂起 / 降饱和时先记住一次入场动画，等真正开始渲染时再播放。
+            // 离线/暂停（IsSuspended）不记入场动画：恢复连接时条应直接显示当前值，不从 0 伸展。
             _pendingEntry = active && IsAnimationEnabled && FlowingGradientAnimation.IsEnabled
-                            && !FlowingGradientAnimation.IsDimmed;
+                            && !FlowingGradientAnimation.IsDimmed && !FlowingGradientAnimation.IsSuspended;
             _isExtending = false;
             _displayValue = _pendingEntry ? 0 : ClampValue(Value);
             _spiralOpacity = 0;
@@ -322,7 +335,8 @@ public sealed class SmartSpeedBar : FrameworkElement
         Window? owner = _window ?? Window.GetWindow(this);
         bool windowReady = owner is null || (owner.IsVisible && owner.WindowState != WindowState.Minimized);
         bool shouldAnimate = IsLoaded && IsVisible && IsAnimationEnabled
-            && FlowingGradientAnimation.IsEnabled && !FlowingGradientAnimation.IsDimmed && windowReady;
+            && FlowingGradientAnimation.IsEnabled && !FlowingGradientAnimation.IsDimmed
+            && !FlowingGradientAnimation.IsSuspended && windowReady;
 
         if (shouldAnimate == _isAnimating)
         {
