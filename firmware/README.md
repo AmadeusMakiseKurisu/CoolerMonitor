@@ -8,8 +8,18 @@ ESP32 Arduino 固件（Phase 1）：5 点曲线、动态槽位、手动挡位、
 ../README.md
 ```
 
-当前版本：`v3.3.4`（固件行为 v3.3.4 / 协议 v4），分支 `main`；需要搭配电脑端 v3.3.4。
-`v3.1.0` / `v3.2.0` / `v3.3.0` / `v3.3.1` / `v3.3.2` / `v3.3.3` / `v3.3.4` 均已打标签。刷写会复位 ESP32。
+当前版本：`v3.3.5`（固件行为 v3.3.5 / 协议 v4），分支 `main`；需要搭配电脑端 v3.3.5。
+`v3.1.0` / `v3.2.0` / `v3.3.0` / `v3.3.1` / `v3.3.2` / `v3.3.3` / `v3.3.4` 均已打标签；`v3.3.5` 随本次发布打标签。刷写会复位 ESP32。
+
+## v3.3.5 变更
+
+### 断链后按键转过手动显示 MANUAL
+
+- `updateDisplay()` 的 Mode 行第一分支 `!pcLinked()` 不再无条件打 `OFFLINE`，改为 `offlineManual ? MANUAL : OFFLINE`。
+- 原因：v3.3.2 把 `!pcLinked()` 提到第一分支后盖掉了 v3.3.1 的「离线后被按键转过 → `MANUAL`」，真断链时按键转入手动会一直显示 `OFFLINE`；PAUSE 与 20 秒心跳路径走 `!pcOnlineForDisplay() && offlineManual` 分支，本来就正常。
+- 预览的 5 秒窗口内仍显示 `OFFLINE`（此时 `offlineManual` 尚未置位），5 秒提交或风速长按后转 `MANUAL`，并一直保持到电脑重连（与 v3.3.1 一致；已提交过手动后再进预览仍显示 `MANUAL`）。
+- 3 秒防抖窗口内 `linkUp` 仍为真，不进入该分支，显示继续按 `pcOnlineForDisplay()` 的冻结快照走；暂停推送时仍显示 `PAUSE`。
+- 体积：app 1,148,912 B（87.6%），静态 RAM 42,156 B（12.9%）。
 
 ## v3.3.4 变更
 
@@ -132,7 +142,7 @@ ESP32 Arduino 固件（Phase 1）：5 点曲线、动态槽位、手动挡位、
 - 左下角两个 9×9 槽位：蓝牙 x=0..8（实际 7×9 图居中，左右各 1px 空，y=54）和时间表时钟 x=9..17（y=54）。
 - 时钟三显一隐（只按电脑下发的 `sstate` 画，设备不推断）：`off` 不画、`idle` 轮廓、`active` 实心、`yielded` 轮廓+暂停条；离线/暂停不画（v3.3.2 起按 `pcOnlineForDisplay()` 绘制：3 秒防抖窗口内冻结在断开那一刻、不提前消失），预览保留。校准期间按 `yielded`（轮廓+暂停条）画——这是当前实现，v3.3.3 已确认以此为准（不再按「校准隐藏时钟」）。
 - Mode 行在 SCHED 接管中显示实际目标：槽位 `2/3 BALANCED`、固定风速/挡位目标 `GEAR`；`+` 表示该时段 ssmart。非接管时 `+` 表示全局智能。
-- Mode 行判定顺序（v3.3.2）：链路不在 → `OFFLINE`；离线后被按键转过 → `MANUAL`；暂停推送 → `PAUSE`；20 秒无联系 → `OFFLINE`；校准 `CALIB`/`AMBIENT`；预览 `MANUAL`（带星标）；SCHED 目标；其余基础。
+- Mode 行判定顺序（v3.3.5）：链路不在 → `offlineManual ? MANUAL : OFFLINE`；离线（含暂停）后被按键转过 → `MANUAL`；暂停推送 → `PAUSE`；20 秒无联系 → `OFFLINE`；校准 `CALIB`/`AMBIENT`；预览 `MANUAL`（带星标）；SCHED 目标；其余基础。
 - 蓝牙图标在 `pcLinked()` 时绘制：满 3 秒判离线时与 OFFLINE、时钟一起消失，防抖窗口内不闪。
 - 校准进入时强制点亮；校准结束后不自行恢复，由电脑重新下发 `#OLED`。
 - 断开满 3 秒由 `endPcSession()` 强制点亮一次；连接期间按电脑 `#OLED` 状态。
@@ -197,4 +207,4 @@ CoolerMonitorFirmware/CoolerMonitorFirmware.ino
 
 PC 运行走蓝牙 COM7；刷写会复位 ESP32，PC 端会自动重连，重连前风扇可能短暂落到离线风速 30%。
 
-编译产物核对：app 区上限 1,310,720 B（1.25 MB），v3.3.4 本地编译得到的 `CoolerMonitorFirmware.ino.bin` 为 1,148,896 B（87.6%；同一源码换一个 build 目录会因对齐有十几字节浮动）。Arduino 编译输出里的 `Sketch uses` 行是代码段统计值，不是 app0 镜像大小；体积核对与刷写都以 build 目录的 .bin 为准。
+编译产物核对：app 区上限 1,310,720 B（1.25 MB），v3.3.5 本地编译得到的 `CoolerMonitorFirmware.ino.bin` 为 1,148,912 B（87.6%；同一源码换一个 build 目录会因对齐有十几字节浮动）。Arduino 编译输出里的 `Sketch uses` 行是代码段统计值，不是 app0 镜像大小；体积核对与刷写都以 build 目录的 .bin 为准。

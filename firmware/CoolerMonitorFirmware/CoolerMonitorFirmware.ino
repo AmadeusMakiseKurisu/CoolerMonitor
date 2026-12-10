@@ -1,4 +1,4 @@
-// CoolerMonitor 固件 v3.3.2（协议 v4）：按键重映射（风速± / 时间表 / 智能 / 模式）、
+// CoolerMonitor 固件 v3.3.5（协议 v4）：按键重映射（风速± / 时间表 / 智能 / 模式）、
 // 手动预览（5 秒回退/提交，预览期间不改输出，起点取存储的手动基础）、设备请求（kact/kseq）、
 // #OLED 屏幕开关、#PAUSE 暂停推送、3 秒蓝牙链路防抖、时间表时钟图标。
 // NVS cfg 结构、魔数、版本与二进制帧格式（FRAME_VER=1）都不变。
@@ -1790,8 +1790,13 @@ void updateDisplay() {
   display.setCursor(0, 0);
   display.print(F("Mode: "));
   if (!pcLinked()) {
-    // 链路没连上：上电从未连接，或链路断开已满 3 秒（防抖窗口内 linkUp 仍为真，不闪 OFFLINE）
-    display.print(F("OFFLINE"));
+    // 链路没连上：上电从未连接，或链路断开已满 3 秒（防抖窗口内 linkUp 仍为真，不闪 OFFLINE）。
+    // 离线后按过风速键、已经提交成手动的（offlineManual），要和暂停/20 秒离线路径一样显示 MANUAL。
+    if (offlineManual) {
+      display.print(F("MANUAL"));
+    } else {
+      display.print(F("OFFLINE"));
+    }
   } else if (!pcOnlineForDisplay() && offlineManual) {
     // 离线（含暂停）后被按键转过：一直显示 MANUAL，直到电脑恢复在线
     display.print(F("MANUAL"));
