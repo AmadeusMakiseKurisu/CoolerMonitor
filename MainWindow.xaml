@@ -1553,8 +1553,8 @@
                                                     <ColumnDefinition Width="*" />
                                                     <ColumnDefinition Width="*" />
                                                 </Grid.ColumnDefinitions>
-                                                <TextBlock Text="40 °C 更安静" FontSize="9.5" Foreground="{DynamicResource TextMutedBrush}" />
-                                                <TextBlock Grid.Column="1" Text="95 °C 更激进" FontSize="9.5" Foreground="{DynamicResource TextMutedBrush}" HorizontalAlignment="Right" />
+                                                <TextBlock Text="40 °C 更激进" FontSize="9.5" Foreground="{DynamicResource TextMutedBrush}" />
+                                                <TextBlock Grid.Column="1" Text="95 °C 更安静" FontSize="9.5" Foreground="{DynamicResource TextMutedBrush}" HorizontalAlignment="Right" />
                                             </Grid>
 
                                             <TextBlock Text="调节策略"
