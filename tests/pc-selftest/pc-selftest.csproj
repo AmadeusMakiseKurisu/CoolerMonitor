@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>pc-selftest</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="CoolerMonitor">
+      <HintPath>..\..\bin\Release\net9.0-windows\CoolerMonitor.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+  <!-- MainWindow.xaml 用 pack://application:,,,/Resources/... 解析到入口程序集，测试进程也要带上这两个图标 -->
+  <ItemGroup>
+    <Resource Include="Resources\app.ico" />
+    <Resource Include="Resources\app-icon.png" />
+  </ItemGroup>
+
+</Project>

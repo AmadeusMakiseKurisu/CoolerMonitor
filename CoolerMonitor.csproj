@@ -28,6 +28,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- tests/ 的自测工程、firmware/ 与 docs/ 属于仓库但不属于本工程，不要被默认通配收进来 -->
+    <Compile Remove="tests/**" />
+    <None Remove="tests/**;firmware/**;docs/**" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="System.IO.Ports" Version="9.0.0" />
     <PackageReference Include="System.Management" Version="9.0.0" />

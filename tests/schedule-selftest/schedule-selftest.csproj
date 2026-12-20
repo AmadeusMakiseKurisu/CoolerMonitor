@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>schedule-selftest</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="CoolerMonitor">
+      <HintPath>..\..\bin\Release\net9.0-windows\CoolerMonitor.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>
