@@ -1,0 +1,7 @@
+# Arduino build outputs
+build/
+*.bin
+*.elf
+*.map
+*.pdb
+*.log
