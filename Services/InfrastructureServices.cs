@@ -91,8 +91,7 @@ public static class SettingsStore
     {
         string[] candidatePaths =
         [
-            Path.Combine(AppContext.BaseDirectory, "CPUwenduhuoqu.exe.Config"),
-            @"D:\Software\Hardware Monitor\CPUwenduhuoqu.exe.Config"
+            Path.Combine(AppContext.BaseDirectory, "CPUwenduhuoqu.exe.Config")
         ];
 
         foreach (string path in candidatePaths)

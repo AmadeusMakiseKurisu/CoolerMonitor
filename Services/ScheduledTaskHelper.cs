@@ -38,7 +38,7 @@ public static class ScheduledTaskHelper
         {
             exe = Process.GetCurrentProcess().MainModule?.FileName;
         }
-        return string.IsNullOrWhiteSpace(exe) ? @"D:\Software\CoolerMonitor.exe" : exe;
+        return string.IsNullOrWhiteSpace(exe) ? Path.Combine(AppContext.BaseDirectory, "CoolerMonitor.exe") : exe;
     }
 
     public static string BuildCreateTaskScript(string exePath)
