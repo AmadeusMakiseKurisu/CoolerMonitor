@@ -1,8 +1,8 @@
 # 压风式散热器 · CoolerMonitor
 
 > 当前版本：PC `v3.3.7` / 固件 `v3.3.5`（协议 v4，两端必须一起升级；v3.3.6/v3.3.7 为 PC 单独发布，固件未改动）
-> 最后更新：2026-12-10
-> **已发布的改动看 [`docs/发布记录.md`](docs/发布记录.md)，当前行为以 [`docs/固件说明_增强版.md`](docs/固件说明_增强版.md) 为准。**
+> 最后更新：2026-12-20
+> **第一次用先看第 4 节「首次使用」。** 已发布的改动看 [`docs/发布记录.md`](docs/发布记录.md)，当前行为以 [`docs/固件说明_增强版.md`](docs/固件说明_增强版.md) 为准。
 
 ## 1. 项目是什么
 
@@ -19,6 +19,19 @@ CoolerMonitor 是一个“PC + ESP32”双向散热控制器：
 - 曲线/挡位以百分比编辑，RPM 辅助显示。
 - 设备与 PC 都做 2%/s 降速限制；升速立即生效。
 - 电脑端曲线库是完整数据源；设备只保存当前槽位表。
+
+### 来源
+
+本项目来自 B 站 UP 主 [究物研社](https://space.bilibili.com/376404862) 的压风式散热器方案：
+
+- 视频：[《笔记本目前最有效的散热器【压风式】》](https://www.bilibili.com/video/BV1Lr421M7u2)
+- 专栏：[《DIY压风式散热器组装说明》](https://www.bilibili.com/read/cv36613704)
+
+材料采购、外壳制作（快递盒 / 亚克力 / 3D 打印）、调速模块的焊接和接线，都以视频和专栏为准。
+
+专栏里的五款中，**带 ESP32 自动调速模块的两款（亚克力自动调速款、3D 打印自动调速款）才用得上本仓库**；另外三款是手动调压，没有 ESP32，不需要程序。
+
+本仓库提供这两款配套的 ESP32 固件和 Windows 电脑端程序，是在 UP 主公开的原版程序基础上的重新实现。
 
 ## 2. 仓库结构
 
@@ -58,8 +71,9 @@ PC 工程就在仓库根目录，固件、自测、文档各占一个子目录�
 | 路径 | 作用 |
 |---|---|
 | `MainWindow.xaml` / `MainWindow.xaml.cs` | 单窗口 UI、页面导航、设备控制编排、Smart、时间表、槽位同步、噪音校准 |
-| `Transport/CoolerSerialClient.cs` | 串口/蓝牙连接、Phase 1 二进制帧、CRC、ACK/NAK、重连、握手 |
-| `Transport/BluetoothPortResolver.cs` | 通过 WMI 找蓝牙虚拟串口并匹配 MAC |
+| `Transport/CoolerSerialClient.cs` | 串口/蓝牙连接、握手、二进制帧、CRC、ACK/NAK、重连 |
+| `Transport/BluetoothPortResolver.cs` | 通过 WMI 找蓝牙虚拟串口、匹配 MAC、给端口排序 |
+| `Providers/Aida64Providers.cs` | AIDA64 共享内存/注册表温度源、CPU/GPU 传感器识别与推荐 |
 | `Models/FanCurve.cs` | 曲线、槽位、挡位、库模型、v3 数据、协议序列化 |
 | `Models/FanSpec.cs` | 风扇规格与唯一的 RPM↔占空比换算 |
 | `Models/Schedule.cs` / `Services/ScheduleService.cs` | 时间表条目、活动窗口、下一次生效 |
@@ -70,7 +84,6 @@ PC 工程就在仓库根目录，固件、自测、文档各占一个子目录�
 | `Services/ScheduledTaskHelper.cs` | 计划任务创建/检查/COM 释放 |
 | `Controls/` | 曲线编辑器、风速条、噪音图、Sparkline、通知浮层、拖动浮层 |
 | `Themes/` | 深/浅主题、Fluent 控件、细滚动条 |
-| `Providers/Aida64Providers.cs` | AIDA64 共享内存/注册表温度源 |
 
 ### 固件
 
@@ -115,7 +128,67 @@ Flash 分区：
 - 运行期 free heap 未通过协议暴露；经典蓝牙栈和缓冲额外占动态堆
 - app1/SPIFFS 空闲但不属于 app0 的连续代码空间
 
-## 4. 构建与运行
+## 4. 首次使用
+
+前提是散热器已经按专栏做好、能上电。顺序是：刷固件 → 蓝牙配对 → 电脑端 → AIDA64。
+
+### 4.1 刷固件
+
+**必须刷本仓库的固件。** 专栏里的原版 ESP32 程序和本电脑端不配套：连上后界面会一直停在「等待握手」，温度不会推送。
+
+1. 按专栏「自动调速模块程序写入说明」装好 Arduino IDE 和 ESP32 开发板支持包（实测版本 `esp32:esp32 2.0.17`），再在库管理器里安装 Adafruit GFX、Adafruit SSD1306、Adafruit BusIO。
+2. 用 USB 线连接 ESP32，开发板选 **ESP32 Dev Module**。
+3. 打开 `firmware/CoolerMonitorFirmware/CoolerMonitorFirmware.ino`，点上传。
+4. 刷完 OLED 点亮、出现 `Mode:` 和 `Fan:` 两行即成功。没连电脑时 `Mode:` 显示 `OFFLINE`，风扇以 30% 运转。
+
+编译报找不到文件或库时，把 `CoolerMonitorFirmware` 文件夹整个复制到纯英文路径再试（文件夹名不能改）。命令行编译和刷写命令见 [`docs/固件说明_增强版.md`](docs/固件说明_增强版.md) 第 8 节。
+
+### 4.2 蓝牙配对
+
+1. 散热器上电。打开 Windows「设置 → 蓝牙和其他设备 → 添加设备」，选择 **压风式散热器** 配对。
+2. 配对后 Windows 会自动分配串口，「设备管理器 → 端口」里会多出一个「标准串行 over Bluetooth 链接 (COMx)」。
+3. 如果只有「传入」端口，或者一个都没有：删除配对后重新配一次；还不行就在「更多蓝牙选项 → COM 端口」里手动添加一个传出端口，设备选压风式散热器。
+
+电脑端会自动选口，优先级从高到低：上次连过的设备 → 名字带「散热器 / Cooler / ESP32」的蓝牙串口 → 其它蓝牙串口 → 普通 USB 串口。蓝牙「传入」端口排在最后，也不会被自动连接。
+
+电脑上还配对了其它蓝牙串口设备、导致选错时：在主卡片的串口下拉框里选名字是「压风式散热器」的那个 COM 口，点「连接」，之后程序会记住。
+
+### 4.3 电脑端
+
+1. 从 Release 下载 `CoolerMonitor.exe`。它是自包含单文件，不用安装、不用装 .NET，放在任意目录双击运行。程序没有数字签名，第一次运行 Windows 可能弹「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」。
+2. 程序启动后会自动扫描串口并连接。连上后主卡片左上角的徽标显示 **已同步**，OLED 上出现电脑推来的 CPU / GPU 温度。
+3. 没有自动连上：按 4.2 在主卡片的下拉框里手动选择，点「连接」。
+4. 「监控」页看温度和风速；「曲线与挡位」页改每个槽位的 5 点曲线；「智能调节」「时间表」「噪音校准」按需开启。设备上的 5 个按键始终可用，两边改的是同一份状态。
+
+### 4.4 AIDA64
+
+温度数据来自 AIDA64，它需要一直开着（商业软件，需自行购买或先用试用版）。
+
+1. 打开 AIDA64，进入「外部程序」设置，勾选「启用共享内存」；旧版本没有这一项，就勾选「允许将监测数据写入注册表」。
+2. 回到本程序，「监控」页出现 CPU / GPU 温度即接通。
+3. 没有温度时，窗口底部的状态栏会直接写出原因，例如「未开启 AIDA64 共享内存」。
+
+### 4.5 检查传感器
+
+「设置 → CPU 传感器 / GPU 传感器」决定推给散热器的是哪两个温度。程序会自动挑一个（CPU 优先 Package，其次 Die / CCD；GPU 优先 Diode，其次 Hot Spot），换电脑后建议确认一次：
+
+- 双显卡笔记本：确认 GPU 一项选的是独显。
+- GPU 下拉框里只剩「独显休眠中」一项：AIDA64 当前没有报出任何 GPU 温度。独显在运行却仍是这样，说明这块显卡不提供温度，此时散热器只按 CPU 温度调速。
+- 想压温更狠，GPU 选 Hot Spot；想更安静，选 Diode。
+
+### 4.6 兼容性
+
+| 项目 | 要求 | 说明 |
+|---|---|---|
+| 散热器 | 专栏的自动调速款 | 带 ESP32 调速模块；手动调压的三款没有 ESP32，用不到本仓库 |
+| ESP32 板 | 带经典蓝牙的 ESP32 | 如 ESP32 Dev Module（CP210x）。ESP32-S2 / S3 / C3 / H2 没有 Bluetooth Serial，固件编译不过 |
+| 风扇 | 4 线 PWM 风扇 | GPIO5 输出 25 kHz PWM。3 线风扇专栏也列为可选，但本项目没有实测 |
+| OLED | SSD1306 128×64，I2C 0x3C | 即专栏里的 0.96 寸 4 针款；SH1106 或地址 0x3D 的屏需要改固件 |
+| esp32 core | 实测 2.0.17 | 固件对 2.x 和 3.x 的 LEDC 接口都做了兼容，3.x 未实测 |
+| Windows | Windows 10 / 11，64 位 | 蓝牙使用系统自带协议栈，第三方蓝牙协议栈没有适配 |
+| 固件 | 本仓库的固件，协议 v3 / v4 | 专栏原版 ESP32 程序不能配套使用 |
+
+## 5. 从源码构建
 
 ### PC 端
 
@@ -142,12 +215,6 @@ dotnet publish CoolerMonitor.csproj -c Release -r win-x64 --self-contained false
   -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -o publish
 ```
 
-运行条件：
-
-- AIDA64 必须运行，并开启共享内存或注册表输出；否则 PC 没有有效温度，不会正常下发。
-- 散热器先在 Windows 里配对，程序按蓝牙 MAC 找到对应的串口；换电脑需要重新配对，COM 号可能变化。
-- 开机启动在程序内的“开机启动配置”页设置。
-
 ### 自测
 
 自测直接引用主工程的 Release 产物，所以先构建主工程再运行；全部通过时输出 `ALL PASS`。
@@ -169,7 +236,7 @@ dotnet run --project tests/schedule-selftest -c Release
 
 完整编译与刷写命令见 [`docs/固件说明_增强版.md`](docs/固件说明_增强版.md) 第 8 节。
 
-## 5. 配置与数据
+## 6. 配置与数据
 
 | 内容 | 位置 |
 |---|---|
@@ -180,7 +247,7 @@ dotnet run --project tests/schedule-selftest -c Release
 
 `profiles.json` 当前为 **v4**：曲线点和挡位存 `DutyPercent`，RPM 为派生值，含按基础的学习状态与稳定 Id。不要手工改版本号；迁移逻辑只向前。
 
-## 6. 协议与控制优先级
+## 7. 协议与控制优先级
 
 ### 连接
 
@@ -201,7 +268,7 @@ dotnet run --project tests/schedule-selftest -c Release
 
 时间表生效时 Smart 显示“已暂停（时间表生效）”，时间表结束后恢复 Smart 或基础曲线。删除槽位会在 `#SLOTS` 后补发 `#MODE`，保持当前运行槽位不越界。
 
-## 7. 开发指南
+## 8. 开发指南
 
 ### 推荐读取顺序
 
@@ -235,7 +302,7 @@ dotnet run --project tests/schedule-selftest -c Release
 11. 换电脑需要重新配蓝牙；串口 COM 号可能变化，程序按 MAC 重新解析。
 12. 日常升级不要 `erase_flash`；刷写会复位设备，重连前短暂离线降速是正常现象。
 
-## 8. 已知限制
+## 9. 已知限制
 
 - 没有 tach 实测 RPM。
 - app1 不承载 OTA；当前没有 OTA 更新流程。
@@ -244,25 +311,28 @@ dotnet run --project tests/schedule-selftest -c Release
 - 没有安装器/自动更新；部署是覆盖单文件 exe。
 - 尚未做 24–72 小时长跑和所有时间表边界压力测试。
 
-## 9. 快速排障
+## 10. 快速排障
 
 | 现象 | 先检查 |
 |---|---|
-| 显示“仅温度” | 固件是否 Phase 1；`#HELLO` 是否切换二进制 |
-| 连不上设备 | 蓝牙是否配对、设备是否上电、串口是否被旧进程占用 |
-| 温度不更新 | AIDA64 是否运行、共享内存/注册表是否开启、传感器 ID |
+| 徽标停在「检测中 / 等待握手」，日志出现「握手超时」 | 散热器里是不是本仓库的固件。专栏原版程序不应答握手，温度不会推送，先按 4.1 刷固件 |
+| 徽标显示「固件过旧」 | 固件协议版本不在 v3–v4，按 4.1 重新刷写 |
+| 提示「未找到目标散热器端口」 | 蓝牙是否配对、设备是否上电、「设备管理器 → 端口」里有没有它的 COM 口（见 4.2） |
+| 自动连到了别的设备 | 在下拉框里手动选名字带「压风式散热器」的 COM 口，再点「连接」 |
+| 没有温度，状态栏提示 AIDA64 | AIDA64 是否运行、共享内存或注册表输出是否开启（见 4.4） |
+| GPU 一栏只有「独显休眠中」 | AIDA64 没有报出 GPU 温度，到「设置」里重选 GPU 传感器（见 4.5） |
 | 风扇突然 30% | PC 断开/程序退出后的离线风速，20 秒后生效 |
 | 刷写失败 | 关闭串口监视器，用 esptool 5.x，115200，四区命令 |
 | 曲线不同步 | 看 `#SLOTS` 是否 ACK，再点“同步到设备”或重启连接 |
 | 时间表没生效 | 是否启用、当前星期/时段、是否在 32 条上限内、设备是否在线 |
 | 噪音校准失败 | Windows 麦克风隐私权限、设备是否被独占、是否选对麦克风 |
 
-## 10. 致谢
+## 11. 致谢
 
-- B 站 UP 主 [垃圾研究社](https://space.bilibili.com/376404862) 的 [DIY 压风式散热器教程](https://www.bilibili.com/video/BV1Lr421M7u2)：本项目的硬件方案、引脚定义和最早的固件骨架来自这套教程及其评论区流传的 ESP32 程序；`firmware/` 与 PC 端是在此基础上的重新实现。
-- [Payton9000/Hardware-Monitor](https://github.com/Payton9000/Hardware-Monitor)（GPL-3.0）：早期使用的电脑端程序；本仓库的 PC 端是其后的 .NET 9 + WPF 重新实现。
+- B 站 UP 主 [究物研社](https://space.bilibili.com/376404862)：[压风式散热器制作视频](https://www.bilibili.com/video/BV1Lr421M7u2) 和 [《DIY压风式散热器组装说明》](https://www.bilibili.com/read/cv36613704)。硬件方案、调速模块的引脚定义和最早的固件骨架都来自这套教程；`firmware/` 与 PC 端是在此基础上的重新实现。
+- [Payton9000/Hardware-Monitor](https://github.com/Payton9000/Hardware-Monitor)（GPL-3.0）：本项目之前使用的电脑端程序由它修改而来；本仓库的 PC 端是其后的 .NET 9 + WPF 重新实现。
 - [TIANLI0/THRM](https://github.com/TIANLI0/THRM)：设计散热器联动功能时的参考。
 
-## 11. 许可证
+## 12. 许可证
 
 [MIT](LICENSE)。AIDA64 是 FinalWire 的商业软件，需自行安装并开启共享内存或注册表输出；本项目只读取它写出的温度数据，与 FinalWire 无关联。
