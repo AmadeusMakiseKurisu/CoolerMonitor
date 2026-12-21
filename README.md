@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](#3-硬件)
 [![.NET](https://img.shields.io/badge/.NET-9-512BD4.svg)](#6-从源码构建)
-[![Release](https://img.shields.io/github/v/release/AmadeusMakiseKurisu/CoolerMonitor?label=release)](https://github.com/AmadeusMakiseKurisu/CoolerMonitor/releases)
+[![Release](https://img.shields.io/badge/release-v3.3.10-brightgreen.svg)](https://github.com/AmadeusMakiseKurisu/CoolerMonitor/releases)
 
 **这个项目是 B 站 DIY 方案的软件部分**：视频 [《笔记本目前最有效的散热器【压风式】》](https://www.bilibili.com/video/BV1Lr421M7u2)（UP 主 [究物研社](https://space.bilibili.com/376404862)）· 专栏 [《DIY压风式散热器组装说明》](https://www.bilibili.com/read/cv36613704)。
 **只有专栏里带 ESP32 调速模块的两款（亚克力自动调速款、3D 打印自动调速款）用得上本仓库**；另外三款是手动调压，没有 ESP32，不需要任何程序。外壳、材料、焊接和接线请看视频和专栏，本仓库只负责软件。
