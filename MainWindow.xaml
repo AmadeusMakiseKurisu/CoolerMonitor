@@ -254,7 +254,7 @@
                                         <ColumnDefinition Width="22" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="◉" FontSize="14" VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                    <Path Style="{StaticResource NavIconPathStyle}" Data="{StaticResource NavMonitorIconGeometry}" />
                                     <TextBlock Grid.Column="1" Text="监控" VerticalAlignment="Center" />
                                 </Grid>
                             </RadioButton>
@@ -265,7 +265,7 @@
                                         <ColumnDefinition Width="22" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="∿" FontSize="15" VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                    <Path Style="{StaticResource NavIconPathStyle}" Data="{StaticResource NavCurveIconGeometry}" />
                                     <TextBlock Grid.Column="1" Text="曲线与挡位" VerticalAlignment="Center" />
                                 </Grid>
                             </RadioButton>
@@ -276,7 +276,7 @@
                                         <ColumnDefinition Width="22" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="✦" FontSize="14" VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                    <Path Style="{StaticResource NavIconPathStyle}" Data="{StaticResource NavSmartIconGeometry}" />
                                     <TextBlock Grid.Column="1" Text="智能调节" VerticalAlignment="Center" />
                                 </Grid>
                             </RadioButton>
@@ -287,7 +287,7 @@
                                         <ColumnDefinition Width="22" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="▦" FontSize="14" VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                    <Path Style="{StaticResource NavIconPathStyle}" Data="{StaticResource NavScheduleIconGeometry}" />
                                     <TextBlock Grid.Column="1" Text="时间表" VerticalAlignment="Center" />
                                 </Grid>
                             </RadioButton>
@@ -298,7 +298,7 @@
                                         <ColumnDefinition Width="22" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="◍" FontSize="14" VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                    <Path Style="{StaticResource NavIconPathStyle}" Data="{StaticResource NavNoiseIconGeometry}" />
                                     <TextBlock Grid.Column="1" Text="噪音校准" VerticalAlignment="Center" />
                                 </Grid>
                             </RadioButton>
@@ -309,7 +309,7 @@
                                         <ColumnDefinition Width="22" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="⚙" FontSize="14" VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                    <Path Style="{StaticResource NavIconPathStyle}" Data="{StaticResource NavSettingsIconGeometry}" />
                                     <TextBlock Grid.Column="1" Text="设置" VerticalAlignment="Center" />
                                 </Grid>
                             </RadioButton>
@@ -320,7 +320,7 @@
                                         <ColumnDefinition Width="22" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="☰" FontSize="14" VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                    <Path Style="{StaticResource NavIconPathStyle}" Data="{StaticResource NavLogIconGeometry}" />
                                     <TextBlock Grid.Column="1" Text="日志" VerticalAlignment="Center" />
                                 </Grid>
                             </RadioButton>

@@ -129,9 +129,9 @@ Check("GearProfile 的 IsActiveBase/IsScheduleTarget 不写进 JSON",
     !gearJson.Contains("IsActiveBase", StringComparison.Ordinal) &&
     !gearJson.Contains("IsScheduleTarget", StringComparison.Ordinal));
 
-// 版本：界面短版本必须带补丁号，能区分 3.3.6/3.3.7/3.3.8
-Check("AppInfo.Version == 3.3.8", AppInfo.Version == "3.3.8", AppInfo.Version);
-Check("AppInfo.DisplayVersion == v3.3.8", AppInfo.DisplayVersion == "v3.3.8", AppInfo.DisplayVersion);
+// 版本：界面短版本必须带补丁号，能区分 3.3.7/3.3.8/3.3.8
+Check("AppInfo.Version == 3.3.9", AppInfo.Version == "3.3.9", AppInfo.Version);
+Check("AppInfo.DisplayVersion == v3.3.9", AppInfo.DisplayVersion == "v3.3.9", AppInfo.DisplayVersion);
 
 // 8. 时间表 21.4 #3/#4 的候选集合语义（EvaluateScheduleAsync 依赖 GetRawActive 判“当前时段”）
 static ScheduleEntry NewEntry(string start, string end)
@@ -731,6 +731,56 @@ internal static class GuiSmoke
                 // 6) 使用说明抽屉（v3.3.8）：问号按钮 / F1 / Esc 的真实行为、浅色与深色主题下的整窗截图，
                 //    外加监控页未连接整窗截图。编号排在最后，但必须跑在第 4、5 步之前：那两步会在内存里改曲线库
                 //    （活动条标记、新增挡位），会出现在监控页的模式行里，不能进文档截图。
+                // 导航图标（v3.3.9）：七个图标从字符改成 16×16 矢量 Path，尺寸、左边缘、垂直中心必须完全一致；
+                // 用字符当图时每个字形的宽度和基线都不同，怎么排都排不齐，这条断言防止再退回去
+                string[] navItems = { "NavMonitorItem", "NavCurveItem", "NavSmartItem", "NavScheduleItem", "NavNoiseItem", "NavSettingsItem", "NavLogItem" };
+                List<string> iconProblems = new();
+                List<double> iconX = new();
+                List<double> iconY = new();
+                List<string?> iconFigures = new();
+                foreach (string navName in navItems)
+                {
+                    if (window.FindName(navName) is not RadioButton navItem || navItem.Content is not Grid navContent)
+                    {
+                        iconProblems.Add($"{navName} 取不到 RadioButton 或内容不是 Grid");
+                        continue;
+                    }
+
+                    System.Windows.Shapes.Path? iconPath = navContent.Children.OfType<System.Windows.Shapes.Path>().FirstOrDefault();
+                    if (iconPath is null)
+                    {
+                        iconProblems.Add($"{navName} 没有矢量图标 Path");
+                        continue;
+                    }
+
+                    if (navContent.Children.OfType<TextBlock>().Any(text => Grid.GetColumn(text) == 0))
+                    {
+                        iconProblems.Add($"{navName} 还留着当图标用的字符");
+                    }
+
+                    if (Math.Abs(iconPath.ActualWidth - 16) > 0.01 || Math.Abs(iconPath.ActualHeight - 16) > 0.01)
+                    {
+                        iconProblems.Add($"{navName} 图标尺寸 {iconPath.ActualWidth:0.#}×{iconPath.ActualHeight:0.#}");
+                    }
+
+                    // 位置按“相对导航项”量：各项是竖向堆叠的，相对窗口的 Y 本来就该不同，
+                    // 要对齐的是图标在同一行里的横向位置与垂直居中
+                    Point topLeft = iconPath.TranslatePoint(new Point(0, 0), navItem);
+                    iconX.Add(Math.Round(topLeft.X, 1));
+                    iconY.Add(Math.Round(topLeft.Y, 1));
+                    iconFigures.Add((iconPath.Data as PathGeometry)?.Figures.ToString());
+                }
+
+                Check("七个导航图标都是 16×16 矢量 Path，没有残留字符图标",
+                    iconProblems.Count == 0,
+                    string.Join("；", iconProblems));
+                Check("七个导航图标在各自行内的左边缘与垂直居中对齐",
+                    iconX.Distinct().Count() == 1 && iconY.Distinct().Count() == 1,
+                    $"行内 X={string.Join("/", iconX)}；行内 Y={string.Join("/", iconY)}");
+                Check("七个导航图标各不相同（没有复制粘贴时漏改）",
+                    iconFigures.Where(figure => figure is not null).Distinct(StringComparer.Ordinal).Count() == navItems.Length,
+                    $"{iconFigures.Where(figure => figure is not null).Distinct(StringComparer.Ordinal).Count()} 种");
+
                 var helpButton = window.FindName("HelpButton") as Button;
                 var drawer = window.FindName("HelpDrawer") as HelpDrawer;
                 Check("window.FindName(\"HelpButton\") 取到问号按钮", helpButton is not null);

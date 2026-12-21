@@ -91,6 +91,24 @@
     <PathGeometry x:Key="TitleBarMoonGeometry"
                   Figures="M 14,8.527 A 6,6 0 1 1 7.473,2 A 4.667,4.667 0 0 0 14,8.527 Z" />
 
+    <!-- 左侧导航图标：统一 16×16 设计框、同一笔画粗细与圆角端点，只描边、颜色跟随导航项的 Foreground。
+         原来的图标是直接拿字符当图（◉ ∿ ✦ ▦ ◍ ⚙ ☰），字符的字形宽度、基线和笔画各不相同，排不出对齐的列 -->
+    <PathGeometry x:Key="NavMonitorIconGeometry"
+                  Figures="M 2.8,3.4 H 13.2 V 10.2 H 2.8 Z M 8,10.2 V 12.4 M 5.6,12.4 H 10.4" />
+    <PathGeometry x:Key="NavCurveIconGeometry"
+                  Figures="M 3.2,3 V 12.8 H 13.2 M 3.6,10.6 L 6.8,7 L 9.6,9 L 12.6,4.6" />
+    <PathGeometry x:Key="NavSmartIconGeometry"
+                  Figures="M 8,2.8 L 9.5,6.5 L 13.2,8 L 9.5,9.5 L 8,13.2 L 6.5,9.5 L 2.8,8 L 6.5,6.5 Z" />
+    <PathGeometry x:Key="NavScheduleIconGeometry"
+                  Figures="M 3.2,4.6 H 12.8 V 13 H 3.2 Z M 3.2,7.6 H 12.8 M 5.8,2.8 V 5.6 M 10.2,2.8 V 5.6" />
+    <PathGeometry x:Key="NavNoiseIconGeometry"
+                  Figures="M 3.4,7.4 V 8.6 M 5.6,5.4 V 10.6 M 8,3.2 V 12.8 M 10.4,5.4 V 10.6 M 12.6,7.4 V 8.6" />
+    <PathGeometry x:Key="NavSettingsIconGeometry"
+                  Figures="M 2.8,5.4 H 13.2 M 2.8,10.6 H 13.2 M 6,3.7 A 1.7,1.7 0 1 1 6,7.1 A 1.7,1.7 0 1 1 6,3.7 M 10.4,8.9 A 1.7,1.7 0 1 1 10.4,12.3 A 1.7,1.7 0 1 1 10.4,8.9" />
+    <!-- 日志：摊开的书卷（左右两页 + 书脊） -->
+    <PathGeometry x:Key="NavLogIconGeometry"
+                  Figures="M 2.8,12.4 V 3.8 C 4.6,3 6.4,3.2 8,4.4 C 9.6,3.2 11.4,3 13.2,3.8 V 12.4 C 11.4,11.7 9.6,11.9 8,13.2 C 6.4,11.9 4.6,11.7 2.8,12.4 M 8,4.4 V 13.2" />
+
     <!-- 问号（使用说明）：细线圆圈 + 问号钩和圆点，同样只描边，颜色跟随按钮 Foreground。 -->
     <PathGeometry x:Key="TitleBarHelpGeometry"
                   Figures="M 8,1.5 A 6.5,6.5 0 1 0 8,14.5 A 6.5,6.5 0 1 0 8,1.5 M 5.9,6.1 C 5.9,5 6.8,4.4 8,4.4 C 9.2,4.4 10.1,5 10.1,6.1 C 10.1,7.2 9.3,7.5 8.7,8 C 8.3,8.3 8,8.7 8,9.3 M 8,11.4 L 8,11.5" />
@@ -839,6 +857,22 @@
     <Style TargetType="ScrollBar" BasedOn="{StaticResource ModernScrollBarStyle}" />
 
     <!-- 左侧导航项（单选，占用主强调色作为选中态） -->
+    <!-- 导航图标：与标题栏图标同一套画法（16×16、只描边、圆角端点），尺寸和对齐由样式统一给定 -->
+    <Style x:Key="NavIconPathStyle" TargetType="Path">
+        <Setter Property="Width" Value="16" />
+        <Setter Property="Height" Value="16" />
+        <Setter Property="Stretch" Value="None" />
+        <Setter Property="Fill" Value="{x:Null}" />
+        <Setter Property="StrokeThickness" Value="1.35" />
+        <Setter Property="StrokeStartLineCap" Value="Round" />
+        <Setter Property="StrokeEndLineCap" Value="Round" />
+        <Setter Property="StrokeLineJoin" Value="Round" />
+        <Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="HorizontalAlignment" Value="Center" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
     <Style x:Key="NavItemStyle" TargetType="RadioButton">
         <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
         <Setter Property="FontSize" Value="13" />
