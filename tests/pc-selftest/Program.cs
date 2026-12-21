@@ -129,9 +129,9 @@ Check("GearProfile 的 IsActiveBase/IsScheduleTarget 不写进 JSON",
     !gearJson.Contains("IsActiveBase", StringComparison.Ordinal) &&
     !gearJson.Contains("IsScheduleTarget", StringComparison.Ordinal));
 
-// 版本：界面短版本必须带补丁号，能区分 3.3.7/3.3.8/3.3.8
-Check("AppInfo.Version == 3.3.9", AppInfo.Version == "3.3.9", AppInfo.Version);
-Check("AppInfo.DisplayVersion == v3.3.9", AppInfo.DisplayVersion == "v3.3.9", AppInfo.DisplayVersion);
+// 版本：界面短版本必须带补丁号，能区分 3.3.8/3.3.9/3.3.8
+Check("AppInfo.Version == 3.3.10", AppInfo.Version == "3.3.10", AppInfo.Version);
+Check("AppInfo.DisplayVersion == v3.3.10", AppInfo.DisplayVersion == "v3.3.10", AppInfo.DisplayVersion);
 
 // 8. 时间表 21.4 #3/#4 的候选集合语义（EvaluateScheduleAsync 依赖 GetRawActive 判“当前时段”）
 static ScheduleEntry NewEntry(string start, string end)
@@ -897,6 +897,53 @@ internal static class GuiSmoke
                 Check("输入框上按 F1：抽屉关闭、输入框内容不变",
                     !drawer.IsOpen && fromBox.Handled && frequencyBox.Text == boxTextBefore,
                     $"FrequencyTextBox={frequencyBox.Text}");
+                // 焦点归还（v3.3.10）：在输入框里按 F1 打开、Esc 关闭后，焦点要回到那个输入框。
+                // 留给标题栏按钮的话，"查一下说明再接着填"的键入会被静默丢弃，按空格还会重新打开抽屉
+                frequencyBox.Focus();
+                DoEvents();
+                Check("测试前提：FrequencyTextBox 能获得键盘焦点",
+                    ReferenceEquals(Keyboard.FocusedElement, frequencyBox),
+                    Keyboard.FocusedElement is FrameworkElement focusedBefore ? focusedBefore.GetType().Name : "null");
+                Press(window, Key.F1);
+                WaitForSlideIn(drawer);
+                Press(window, Key.Escape);
+                WaitForSlideOut(drawer);
+                DoEvents();
+                Check("关闭抽屉后焦点回到打开前的输入框，而不是标题栏按钮",
+                    ReferenceEquals(Keyboard.FocusedElement, frequencyBox),
+                    Keyboard.FocusedElement is FrameworkElement focusedAfter ? focusedAfter.GetType().Name : "null");
+
+                // 遮罩的关闭规则（v3.3.10）：只有"按在遮罩上、也在遮罩上松开"才算点外面。
+                // 从面板拖到遮罩松开不该关；双击问号时第二次松开落在遮罩上也不该关（刚滑入的 220 毫秒内忽略）
+                var shade = (Border)drawer.FindName("Shade");
+                drawer.Open("监控页");
+                shade.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                {
+                    RoutedEvent = UIElement.PreviewMouseDownEvent
+                });
+                shade.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                {
+                    RoutedEvent = UIElement.MouseLeftButtonUpEvent
+                });
+                Check("刚滑入时落在遮罩上的松开不算点外面（双击问号不会把抽屉关掉）", drawer.IsOpen, SlideState(drawer));
+                WaitForSlideIn(drawer);
+                Thread.Sleep(260);
+                shade.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                {
+                    RoutedEvent = UIElement.MouseLeftButtonUpEvent
+                });
+                Check("遮罩上只有松开、没有按下时不关闭抽屉", drawer.IsOpen, SlideState(drawer));
+                shade.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                {
+                    RoutedEvent = UIElement.PreviewMouseDownEvent
+                });
+                shade.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                {
+                    RoutedEvent = UIElement.MouseLeftButtonUpEvent
+                });
+                Check("在遮罩上按下又在遮罩上松开 → 关闭抽屉", !drawer.IsOpen, SlideState(drawer));
+                WaitForSlideOut(drawer);
+
                 advanced.IsExpanded = false;
                 window.UpdateLayout();
                 DoEvents();

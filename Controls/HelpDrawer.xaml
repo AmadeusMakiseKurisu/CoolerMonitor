@@ -7,6 +7,7 @@
              WindowChrome.IsHitTestVisibleInChrome="True"
              KeyboardNavigation.TabNavigation="Cycle"
              KeyboardNavigation.ControlTabNavigation="Cycle"
+             PreviewMouseDown="Drawer_PreviewMouseDown"
              Visibility="Collapsed">
     <!-- Tab / Shift+Tab 只在抽屉内部循环（TabNavigation=Cycle）：遮罩下面的页面控件还能拿到键盘焦点的话，
          焦点会跑进被盖住的输入框里，看不见却在接收按键 -->

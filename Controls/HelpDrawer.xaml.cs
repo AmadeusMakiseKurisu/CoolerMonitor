@@ -65,6 +65,13 @@ public partial class HelpDrawer : UserControl
     private bool _documentReady;
     private bool _documentFailed;
 
+    /// <summary>打开前键盘焦点所在的元素：关闭后还给调用方，避免"查一下说明再接着填"时输入跑到标题栏。</summary>
+    private IInputElement? _previousFocus;
+    /// <summary>左键是否按在遮罩上：只有"按在遮罩、也在遮罩上松开"才算点外面，避免从面板拖到遮罩松开时误关。</summary>
+    private bool _shadePressed;
+    /// <summary>刚滑入的这段时间里忽略遮罩点击：双击问号时第二次的松开会落在遮罩上，不能把刚打开的抽屉关掉。</summary>
+    private DateTime _shadeIgnoreUntilUtc;
+
     public HelpDrawer()
     {
         InitializeComponent();
@@ -94,8 +101,11 @@ public partial class HelpDrawer : UserControl
         set => SetValue(IsOpenProperty, value);
     }
 
-    /// <summary>抽屉开始关闭（IsOpen 变为 false）时触发；主窗口用它把焦点还给问号按钮。</summary>
+    /// <summary>抽屉收起（滑出动画结束、已经 Collapsed）时触发；主窗口用它把焦点还回去。</summary>
     public event EventHandler? Closed;
+
+    /// <summary>打开前键盘焦点所在的元素；主窗口在关闭后用它把焦点还回去。</summary>
+    public IInputElement? FocusBeforeOpen => _previousFocus;
 
     /// <summary>真正打开外部链接的动作，默认交给系统默认浏览器；自测可以换成不启动进程的实现。</summary>
     public Action<string> ExternalLinkOpener { get; set; }
@@ -139,6 +149,7 @@ public partial class HelpDrawer : UserControl
         EnsureDocument();
         StatusText.Visibility = Visibility.Collapsed;
         UpdateDrawerWidth();
+        _previousFocus = Keyboard.FocusedElement;
         IsOpen = true;
 
         // 第一次打开时整棵可视树才展开：先把模板套上、正文排好版，下面才量得到标题的位置
@@ -394,6 +405,10 @@ public partial class HelpDrawer : UserControl
         if (open)
         {
             Visibility = Visibility.Visible;
+            Shade.IsHitTestVisible = true;
+            _shadePressed = false;
+            // 双击问号：第一次松开在按钮上打开了抽屉，第二次的松开会落在遮罩上，滑入结束前不算"点外面"
+            _shadeIgnoreUntilUtc = DateTime.UtcNow + TimeSpan.FromMilliseconds(220);
             var easeOut = new QuadraticEase { EasingMode = EasingMode.EaseOut };
             Shade.BeginAnimation(OpacityProperty, new DoubleAnimation(opacity0, 1, SlideDuration) { EasingFunction = easeOut });
             Slide.BeginAnimation(
@@ -402,18 +417,23 @@ public partial class HelpDrawer : UserControl
             return;
         }
 
+        // 收起过程中别让透明的遮罩继续吞点击：Esc 关掉后马上点页面按钮，第一次点击要能落到页面
+        Shade.IsHitTestVisible = false;
+        _shadePressed = false;
         var easeIn = new QuadraticEase { EasingMode = EasingMode.EaseIn };
         var fadeOut = new DoubleAnimation(opacity0, 0, SlideDuration) { EasingFunction = easeIn };
         fadeOut.Completed += (_, _) =>
         {
-            // 滑出期间可能又被重新打开，此时不要收起
-            if (!IsOpen)
+            // 滑出期间可能又被重新打开，此时不要收起、也不要算"已关闭"
+            if (IsOpen)
             {
-                Visibility = Visibility.Collapsed;
+                return;
             }
+
+            Visibility = Visibility.Collapsed;
+            Closed?.Invoke(this, EventArgs.Empty);
         };
 
-        Closed?.Invoke(this, EventArgs.Empty);
         Shade.BeginAnimation(OpacityProperty, fadeOut);
         Slide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(x0, Slider.Width, SlideDuration) { EasingFunction = easeIn });
     }
@@ -456,7 +476,32 @@ public partial class HelpDrawer : UserControl
         return null;
     }
 
-    private void Shade_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => Close();
+    /// <summary>
+    /// 记下这一下左键是按在遮罩上还是按在面板上（从面板拖到遮罩松开时不该关）。
+    /// 这里用 PreviewMouseDown（隧道事件）：PreviewMouseLeftButtonDown 是 Direct 事件，不会传到本控件。
+    /// </summary>
+    private void Drawer_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left)
+        {
+            return;
+        }
+
+        _shadePressed = e.OriginalSource is DependencyObject source &&
+                        (ReferenceEquals(source, Shade) || Shade.IsAncestorOf(source));
+    }
+
+    private void Shade_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        bool pressedOnShade = _shadePressed;
+        _shadePressed = false;
+        if (!pressedOnShade || DateTime.UtcNow < _shadeIgnoreUntilUtc)
+        {
+            return;
+        }
+
+        Close();
+    }
 
     private void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
 

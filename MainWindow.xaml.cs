@@ -569,8 +569,8 @@ public partial class MainWindow : Window
         _notifications.UnreadChanged += (_, _) => NotificationBell.HasUnread = _notifications.HasUnread;
         NotificationFlyout.ItemsSource = _notifications.Items;
 
-        // 使用说明抽屉：关闭后焦点回到问号按钮
-        HelpDrawer.Closed += (_, _) => HelpButton.Focus();
+        // 使用说明抽屉：收起后把键盘焦点还给打开前的控件（没有可还的就回到问号按钮）
+        HelpDrawer.Closed += (_, _) => RestoreFocusAfterHelp();
         StateChanged += (_, _) =>
         {
             UpdateWindowStateUi();
@@ -4568,6 +4568,28 @@ public partial class MainWindow : Window
         HelpDrawer.Close();
     }
 
+    /// <summary>
+    /// 抽屉收起后把键盘焦点还给打开前的元素：常见流程是"在输入框里干活 → F1 查说明 → Esc 关掉 → 接着输入"，
+    /// 焦点如果留在标题栏按钮上，后续键入会被静默丢弃；按空格/回车还会又打开抽屉。
+    /// 页面已切走、控件已隐藏、或焦点本来就在抽屉里时，退回问号按钮。
+    /// </summary>
+    private void RestoreFocusAfterHelp()
+    {
+        if (HelpDrawer.FocusBeforeOpen is FrameworkElement target &&
+            target.IsVisible &&
+            !HelpDrawer.IsAncestorOf(target) &&
+            IsAncestorOf(target))
+        {
+            Keyboard.Focus(target);
+            if (ReferenceEquals(Keyboard.FocusedElement, target))
+            {
+                return;
+            }
+        }
+
+        HelpButton.Focus();
+    }
+
     private void HelpButton_Click(object sender, RoutedEventArgs e)
     {
         OpenHelp();
@@ -4578,6 +4600,16 @@ public partial class MainWindow : Window
         // F1 开关使用说明。F1 不是可输入的字符，文本框里按它不影响输入
         if (e.Key == Key.F1)
         {
+            // 按住 F1 的键盘自动重复会让抽屉反复开关；拖动排序中也不打断（否则 Esc 会先结束拖动、抽屉关不掉）
+            if (e.IsRepeat ||
+                _dragSlotRow is not null ||
+                _dragGear is not null ||
+                _dragSchedule is not null)
+            {
+                e.Handled = true;
+                return;
+            }
+
             if (HelpDrawer.IsOpen)
             {
                 CloseHelp();
@@ -6456,8 +6488,14 @@ public partial class MainWindow : Window
         if (!valid)
         {
             UpdateCurveStatus($"曲线名称不合法：{error}");
-            CurveRenameBox.Focus();
-            CurveRenameBox.SelectAll();
+            // 使用说明抽屉打开时不抢回焦点：否则焦点留在被遮罩盖住的输入框里，
+            // 继续键入会改看不见的名字，Tab 也会跑出抽屉
+            if (!HelpDrawer.IsOpen)
+            {
+                CurveRenameBox.Focus();
+                CurveRenameBox.SelectAll();
+            }
+
             return;
         }
 
