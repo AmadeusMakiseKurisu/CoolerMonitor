@@ -194,6 +194,9 @@ public partial class MainWindow : Window
     private const double ModeRowDimOpacity = 0.55;                  // 模式行离线/暂停时的变暗程度（计划 1.6）
     private bool _smartSpeedRowShown;                               // 智能风速行当前是否展开
 
+    // 内置使用说明抽屉：打开时按当前页面滚到指南里对应的章节
+    private string _currentPage = "Monitor";                         // ShowPage 最后收到的页面名
+
     // v3.3.3 风速条冻结（计划 1.5）：live 时每帧写快照，中途断开/暂停后一律显示这份最后的数值
     private bool _speedFlowSnapshotValid;      // 是否已经有可冻结的实时快照
     private int? _presetTargetDuty;            // 预设条的基础目标（计划 1.3）；null = 还没有过目标
@@ -565,6 +568,9 @@ public partial class MainWindow : Window
         // 通知：铃铛红点跟随未读状态；面板直接绑定本次运行的通知列表
         _notifications.UnreadChanged += (_, _) => NotificationBell.HasUnread = _notifications.HasUnread;
         NotificationFlyout.ItemsSource = _notifications.Items;
+
+        // 使用说明抽屉：关闭后焦点回到问号按钮
+        HelpDrawer.Closed += (_, _) => HelpButton.Focus();
         StateChanged += (_, _) =>
         {
             UpdateWindowStateUi();
@@ -709,6 +715,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _currentPage = page;
         MonitorPage.Visibility = page == "Monitor" ? Visibility.Visible : Visibility.Collapsed;
         CurvePage.Visibility = page == "Curve" ? Visibility.Visible : Visibility.Collapsed;
         SmartPage.Visibility = page == "Smart" ? Visibility.Visible : Visibility.Collapsed;
@@ -4545,8 +4552,45 @@ public partial class MainWindow : Window
         _notifications.Clear();
     }
 
+    /// <summary>
+    /// 打开使用说明并滚到当前页面对应的章节；问号按钮与 F1 共用。
+    /// 通知面板同时收起，免得开着却被抽屉盖住。
+    /// </summary>
+    public void OpenHelp()
+    {
+        NotificationFlyout.IsOpen = false;
+        HelpDrawer.Open(HelpDrawer.SectionForPage(_currentPage));
+    }
+
+    /// <summary>关闭使用说明抽屉；没打开时什么也不做。</summary>
+    public void CloseHelp()
+    {
+        HelpDrawer.Close();
+    }
+
+    private void HelpButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenHelp();
+    }
+
     private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        // F1 开关使用说明。F1 不是可输入的字符，文本框里按它不影响输入
+        if (e.Key == Key.F1)
+        {
+            if (HelpDrawer.IsOpen)
+            {
+                CloseHelp();
+            }
+            else
+            {
+                OpenHelp();
+            }
+
+            e.Handled = true;
+            return;
+        }
+
         if (e.Key == Key.Escape && _dragSlotRow is not null)
         {
             EndSlotDrag(false);
@@ -4564,6 +4608,13 @@ public partial class MainWindow : Window
         if (e.Key == Key.Escape && _dragSchedule is not null)
         {
             EndScheduleDrag(false);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Escape && HelpDrawer.IsOpen)
+        {
+            HelpDrawer.Close();
             e.Handled = true;
             return;
         }

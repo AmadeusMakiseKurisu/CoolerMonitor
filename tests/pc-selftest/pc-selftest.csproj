@@ -13,6 +13,18 @@
     <Reference Include="CoolerMonitor">
       <HintPath>..\..\bin\Release\net9.0-windows\CoolerMonitor.dll</HintPath>
     </Reference>
+    <!-- 使用说明抽屉（HelpDrawer）用到的 MdXaml 及其两个依赖是主工程的 NuGet 包：必须写成直接引用，
+         它们才会进 pc-selftest.deps.json、运行时才加载得到。构建虽然会把“引用的依赖项”复制到输出目录，
+         但不写进 deps.json，gui 路径创建主窗口时会 FileNotFoundException（MdXaml） -->
+    <Reference Include="MdXaml">
+      <HintPath>..\..\bin\Release\net9.0-windows\MdXaml.dll</HintPath>
+    </Reference>
+    <Reference Include="MdXaml.Plugins">
+      <HintPath>..\..\bin\Release\net9.0-windows\MdXaml.Plugins.dll</HintPath>
+    </Reference>
+    <Reference Include="ICSharpCode.AvalonEdit">
+      <HintPath>..\..\bin\Release\net9.0-windows\ICSharpCode.AvalonEdit.dll</HintPath>
+    </Reference>
   </ItemGroup>
 
   <!-- MainWindow.xaml 用 pack://application:,,,/Resources/... 解析到入口程序集，测试进程也要带上这两个图标 -->

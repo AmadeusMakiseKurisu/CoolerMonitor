@@ -12,7 +12,7 @@
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>3.3.7</Version>
+    <Version>3.3.8</Version>
     <Product>压风式散热器助手 (CoolerMonitor)</Product>
     <Description>现代高稳定性硬件温度监测与压风式散热器蓝牙控制工具</Description>
 
@@ -37,11 +37,20 @@
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="System.IO.Ports" Version="9.0.0" />
     <PackageReference Include="System.Management" Version="9.0.0" />
+    <!-- 标题栏问号按钮的使用说明抽屉：Markdown 渲染控件（MIT，依赖 MdXaml.Plugins 与 AvalonEdit 一并带入） -->
+    <PackageReference Include="MdXaml" Version="1.27.0" />
   </ItemGroup>
 
   <ItemGroup>
     <Resource Include="Resources\app.ico" />
     <Resource Include="Resources\app-icon.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 内置使用说明：指南正文与它所在目录下的图片嵌进 exe，抽屉用 pack URI 读取。
+         images 整个目录按通配符收录：没被指南引用的图也会一并嵌进去，要精简体积就删掉图片文件本身 -->
+    <Resource Include="docs\使用指南.md" />
+    <Resource Include="docs\images\*.png" />
   </ItemGroup>
 
 </Project>

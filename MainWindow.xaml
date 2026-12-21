@@ -79,6 +79,16 @@
                                                    Margin="0,0,2,0"
                                                    Click="NotificationBell_Click" />
 
+                        <!-- 使用说明：细线圆圈问号，图标与悬停效果沿用标题栏按钮样式；F1 也能开关 -->
+                        <Button x:Name="HelpButton"
+                                Style="{StaticResource TitleBarButtonStyle}"
+                                ToolTip="使用说明 (F1)"
+                                Click="HelpButton_Click"
+                                Margin="0,0,2,0">
+                            <Path Style="{StaticResource TitleBarIconPathStyle}"
+                                  Data="{StaticResource TitleBarHelpGeometry}" />
+                        </Button>
+
                         <Button Style="{StaticResource TitleBarButtonStyle}"
                                 ToolTip="切换深色 / 浅色主题"
                                 Click="ThemeToggleButton_Click"
@@ -3279,6 +3289,11 @@
                                          Margin="0,96,12,0"
                                          Panel.ZIndex="200"
                                          ClearRequested="NotificationFlyout_ClearRequested" />
+
+            <!-- 使用说明抽屉：窗口级，铺满整个窗口（含标题栏）盖在所有页面之上；F1 / 问号按钮打开，Esc、点遮罩或点关闭按钮关闭 -->
+            <controls:HelpDrawer x:Name="HelpDrawer"
+                                 Grid.RowSpan="4"
+                                 Panel.ZIndex="300" />
         </Grid>
     </Border>
 </Window>

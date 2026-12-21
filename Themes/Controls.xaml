@@ -91,6 +91,10 @@
     <PathGeometry x:Key="TitleBarMoonGeometry"
                   Figures="M 14,8.527 A 6,6 0 1 1 7.473,2 A 4.667,4.667 0 0 0 14,8.527 Z" />
 
+    <!-- 问号（使用说明）：细线圆圈 + 问号钩和圆点，同样只描边，颜色跟随按钮 Foreground。 -->
+    <PathGeometry x:Key="TitleBarHelpGeometry"
+                  Figures="M 8,1.5 A 6.5,6.5 0 1 0 8,14.5 A 6.5,6.5 0 1 0 8,1.5 M 5.9,6.1 C 5.9,5 6.8,4.4 8,4.4 C 9.2,4.4 10.1,5 10.1,6.1 C 10.1,7.2 9.3,7.5 8.7,8 C 8.3,8.3 8,8.7 8,9.3 M 8,11.4 L 8,11.5" />
+
     <!-- 最大化：一个方框；还原：两个叠放的方框。均为 16×16 设计框，与其它标题栏图标同一套描边。 -->
     <PathGeometry x:Key="TitleBarMaximizeGeometry"
                   Figures="M 4.5,4.5 H 11.5 V 11.5 H 4.5 Z" />

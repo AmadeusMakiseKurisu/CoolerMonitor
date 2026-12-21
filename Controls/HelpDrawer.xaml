@@ -1,0 +1,344 @@
+<UserControl x:Class="CoolerMonitor.Controls.HelpDrawer"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:avalonEdit="http://icsharpcode.net/sharpdevelop/avalonedit"
+             xmlns:local="clr-namespace:CoolerMonitor.Controls"
+             xmlns:mdx="clr-namespace:MdXaml;assembly=MdXaml"
+             WindowChrome.IsHitTestVisibleInChrome="True"
+             KeyboardNavigation.TabNavigation="Cycle"
+             KeyboardNavigation.ControlTabNavigation="Cycle"
+             Visibility="Collapsed">
+    <!-- Tab / Shift+Tab 只在抽屉内部循环（TabNavigation=Cycle）：遮罩下面的页面控件还能拿到键盘焦点的话，
+         焦点会跑进被盖住的输入框里，看不见却在接收按键 -->
+
+    <UserControl.Resources>
+        <!-- 代码块语法高亮跟随前景色（深色主题下关键字、注释、字符串才看得清），实现见 HelpDrawer.xaml.cs -->
+        <local:HelpSyntaxHighlightConverter x:Key="HelpSyntaxHighlightConverter" />
+
+        <!-- 目录项：扁平方角标签，悬停才有底色 -->
+        <Style x:Key="HelpTocItemStyle" TargetType="Button">
+            <Setter Property="Height" Value="26" />
+            <Setter Property="Padding" Value="9,0" />
+            <Setter Property="Margin" Value="0,1,4,1" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bg"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="{DynamicResource ControlHoverBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!--
+          使用说明正文样式：赋给 MarkdownScrollViewer 的 MarkdownStyle。
+          结构照 MdXaml 内置样式的做法：隐式样式 + Tag 触发器（Tag 值由 MdXaml 写死）；
+          字体在代码里绑到宿主控件（也就是窗口）的 FontFamily，所有颜色都是 DynamicResource 绑定主题画刷，
+          切换主题时文档不用重新渲染就会跟着变。
+        -->
+        <Style x:Key="HelpMarkdownStyle" TargetType="FlowDocument">
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="LineHeight" Value="20" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="TextAlignment" Value="Left" />
+            <Setter Property="PagePadding" Value="0" />
+
+            <Style.Resources>
+                <Style TargetType="Paragraph">
+                    <Setter Property="Margin" Value="0,6,0,6" />
+                    <Style.Triggers>
+                        <Trigger Property="Tag" Value="Heading1">
+                            <Setter Property="FontSize" Value="24" />
+                            <Setter Property="LineHeight" Value="32" />
+                            <Setter Property="FontWeight" Value="Bold" />
+                            <Setter Property="Margin" Value="0,0,0,10" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="Heading2">
+                            <Setter Property="FontSize" Value="18" />
+                            <Setter Property="LineHeight" Value="26" />
+                            <Setter Property="FontWeight" Value="Bold" />
+                            <Setter Property="Margin" Value="0,20,0,6" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="Heading3">
+                            <Setter Property="FontSize" Value="14.5" />
+                            <Setter Property="FontWeight" Value="SemiBold" />
+                            <Setter Property="Margin" Value="0,14,0,4" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="Heading4">
+                            <Setter Property="FontWeight" Value="SemiBold" />
+                            <Setter Property="Margin" Value="0,10,0,2" />
+                        </Trigger>
+                        <!-- MdXaml 的 Note 语法（行首 <）：当成一条带边框的提示 -->
+                        <Trigger Property="Tag" Value="Note">
+                            <Setter Property="Margin" Value="0,6,0,6" />
+                            <Setter Property="Padding" Value="10,6" />
+                            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+                            <Setter Property="BorderThickness" Value="1" />
+                            <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+
+                <!-- 行内代码：等宽字体；文字借用主题里现成的琥珀色（时间表接管色系的文字色），深浅主题下都醒目又可读 -->
+                <Style TargetType="Run">
+                    <Style.Triggers>
+                        <Trigger Property="Tag" Value="CodeSpan">
+                            <Setter Property="FontFamily" Value="Consolas, Microsoft YaHei UI" />
+                            <Setter Property="FontSize" Value="12" />
+                            <Setter Property="Foreground" Value="{DynamicResource SegmentTakeoverIdleTextBrush}" />
+                            <Setter Property="Background" Value="{DynamicResource ControlHoverBrush}" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+                <Style TargetType="Span">
+                    <Style.Triggers>
+                        <Trigger Property="Tag" Value="CodeSpan">
+                            <Setter Property="FontFamily" Value="Consolas, Microsoft YaHei UI" />
+                            <Setter Property="FontSize" Value="12" />
+                            <Setter Property="Foreground" Value="{DynamicResource SegmentTakeoverIdleTextBrush}" />
+                            <Setter Property="Background" Value="{DynamicResource ControlHoverBrush}" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+
+                <!-- 链接：主题里的深蓝 / 浅蓝文字色；点击由 HelpDrawer 接管，站内锚点滚动、外链交给系统浏览器 -->
+                <Style TargetType="Hyperlink">
+                    <Setter Property="Foreground" Value="{DynamicResource SegmentIdleTextBrush}" />
+                    <Setter Property="TextDecorations" Value="None" />
+                    <Style.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter Property="TextDecorations" Value="Underline" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+
+                <!-- 引用块：左侧强调色竖条 -->
+                <Style TargetType="Section">
+                    <Style.Triggers>
+                        <Trigger Property="Tag" Value="Blockquote">
+                            <Setter Property="Padding" Value="12,6" />
+                            <Setter Property="Margin" Value="0,6,0,6" />
+                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                            <Setter Property="BorderThickness" Value="3,0,0,0" />
+                            <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+
+                <Style TargetType="List">
+                    <Setter Property="Margin" Value="0,4,0,4" />
+                    <Setter Property="Padding" Value="24,0,0,0" />
+                </Style>
+                <Style TargetType="ListItem">
+                    <Setter Property="Margin" Value="0,2,0,2" />
+                </Style>
+
+                <!-- 表格：表头略深、隔行换色，线用卡片描边色 -->
+                <Style TargetType="Table">
+                    <Setter Property="CellSpacing" Value="0" />
+                    <Setter Property="BorderThickness" Value="1" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+                    <Setter Property="Margin" Value="0,6,0,6" />
+                </Style>
+                <Style TargetType="TableRowGroup">
+                    <Style.Triggers>
+                        <Trigger Property="Tag" Value="TableHeader">
+                            <Setter Property="FontWeight" Value="SemiBold" />
+                            <Setter Property="Background" Value="{DynamicResource ControlHoverBrush}" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+                <Style TargetType="TableRow">
+                    <Style.Triggers>
+                        <Trigger Property="Tag" Value="EvenTableRow">
+                            <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+                <Style TargetType="TableCell">
+                    <Setter Property="BorderThickness" Value="1" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+                    <Setter Property="Padding" Value="8,5" />
+                </Style>
+
+                <!-- 围栏代码块：MdXaml 用 AvalonEdit 的 TextEditor 渲染；高亮配色按前景色适配 -->
+                <Style TargetType="avalonEdit:TextEditor">
+                    <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+                    <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+                    <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+                    <Setter Property="BorderThickness" Value="1" />
+                    <Setter Property="Padding" Value="8,6" />
+                    <Setter Property="Margin" Value="0,6,0,6" />
+                    <Setter Property="FontFamily" Value="Consolas, Microsoft YaHei UI" />
+                    <Setter Property="FontSize" Value="12.5" />
+                    <Setter Property="HorizontalScrollBarVisibility" Value="Auto" />
+                    <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+                    <Setter Property="SyntaxHighlighting">
+                        <Setter.Value>
+                            <MultiBinding Converter="{StaticResource HelpSyntaxHighlightConverter}">
+                                <Binding Path="Foreground" RelativeSource="{RelativeSource Self}" />
+                                <Binding Path="Tag" RelativeSource="{RelativeSource Self}" />
+                            </MultiBinding>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+
+                <Style TargetType="BlockUIContainer">
+                    <Style.Triggers>
+                        <Trigger Property="Tag" Value="RuleSingle">
+                            <Setter Property="Margin" Value="0,10,0,10" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+
+                <!-- 图片：按阅读区宽度缩小，不把抽屉撑出横向滚动 -->
+                <Style TargetType="Image">
+                    <Setter Property="RenderOptions.BitmapScalingMode" Value="HighQuality" />
+                    <Setter Property="Margin" Value="0,6,0,2" />
+                    <Setter Property="MaxWidth" Value="{Binding RelativeSource={RelativeSource AncestorType=ScrollContentPresenter}, Path=ActualWidth}" />
+                </Style>
+
+                <!-- 分隔线：三个连字符画成 Separator，下划线或等号那种分隔线里还有 Rectangle -->
+                <Style TargetType="Separator">
+                    <Setter Property="Background" Value="{DynamicResource DividerBrush}" />
+                </Style>
+                <Style TargetType="Rectangle">
+                    <Setter Property="Fill" Value="{DynamicResource DividerBrush}" />
+                </Style>
+            </Style.Resources>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid>
+        <!-- 遮罩：盖住整个窗口（含标题栏）。WindowChrome 默认把标题栏那一段的点击当成拖动窗口，
+             IsHitTestVisibleInChrome 让这一段照样点得到遮罩；点一下就关闭 -->
+        <Border x:Name="Shade"
+                Background="#66000000"
+                Opacity="0"
+                WindowChrome.IsHitTestVisibleInChrome="True"
+                MouseLeftButtonUp="Shade_MouseLeftButtonUp" />
+
+        <!-- 滑动的整体：面板 + 左侧一条渐变当投影。投影不做成 DropShadowEffect，挂了它正文会失去 ClearType 变虚 -->
+        <Grid x:Name="Slider"
+              Width="588"
+              HorizontalAlignment="Right">
+            <Grid.RenderTransform>
+                <!-- 初始停在屏幕右侧之外：第一次打开也从这里滑入 -->
+                <TranslateTransform x:Name="Slide" X="588" />
+            </Grid.RenderTransform>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="28" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Rectangle>
+                <Rectangle.Fill>
+                    <LinearGradientBrush StartPoint="1,0" EndPoint="0,0">
+                        <GradientStop Color="#50000000" Offset="0" />
+                        <GradientStop Color="#00000000" Offset="1" />
+                    </LinearGradientBrush>
+                </Rectangle.Fill>
+            </Rectangle>
+
+            <Border x:Name="Panel"
+                    Grid.Column="1"
+                    Background="{DynamicResource PopupBackgroundBrush}"
+                    BorderBrush="{DynamicResource CardBorderBrush}"
+                    BorderThickness="1,0,0,0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <!-- 标题 + 关闭（沿用标题栏按钮样式） -->
+                    <Grid Margin="20,12,8,8">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="使用说明"
+                                       FontSize="15"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextPrimaryBrush}" />
+                            <TextBlock Text="按 F1 或 Esc 关闭"
+                                       FontSize="11.5"
+                                       Margin="10,0,0,1"
+                                       VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextSecondaryBrush}" />
+                        </StackPanel>
+                        <Button x:Name="CloseButton"
+                                HorizontalAlignment="Right"
+                                Style="{StaticResource TitleBarButtonStyle}"
+                                ToolTip="关闭 (Esc)"
+                                Click="CloseButton_Click">
+                            <Path Style="{StaticResource TitleBarIconPathStyle}"
+                                  Data="{StaticResource TitleBarCloseGeometry}" />
+                        </Button>
+                    </Grid>
+
+                    <!-- 目录：由代码按指南的二级标题填入，点一项滚到对应章节 -->
+                    <ScrollViewer Grid.Row="1"
+                                  Margin="14,0,12,4"
+                                  MaxHeight="88"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <WrapPanel x:Name="TocPanel" />
+                    </ScrollViewer>
+
+                    <!-- 正文：Source 在第一次打开时才在代码里赋值（延迟渲染），资源读取与图片路径都按 pack URI。
+                         打开后焦点挪到这里（页面输入框不能再接收按键），焦点虚线框不要，否则整块正文会被虚线圈住。
+                         指南远比抽屉高，滚动条固定显示：Auto 的话第一次排版会先出一版、滚动条出现后再排一版，章节定位跟着偏 -->
+                    <mdx:MarkdownScrollViewer x:Name="Viewer"
+                                              Grid.Row="2"
+                                              Margin="20,6,8,0"
+                                              Padding="0,4,6,24"
+                                              Background="Transparent"
+                                              BorderThickness="0"
+                                              FocusVisualStyle="{x:Null}"
+                                              Foreground="{DynamicResource TextPrimaryBrush}"
+                                              MarkdownStyle="{StaticResource HelpMarkdownStyle}"
+                                              IsToolBarVisible="False"
+                                              Focusable="True"
+                                              IsSelectionEnabled="True"
+                                              DisabledLazyLoad="True"
+                                              VerticalScrollBarVisibility="Visible"
+                                              HorizontalScrollBarVisibility="Disabled" />
+
+                    <!-- 渲染失败或内嵌资源缺失时的可读提示（正常时隐藏） -->
+                    <TextBlock x:Name="ErrorText"
+                               Grid.Row="2"
+                               Margin="28,24,28,0"
+                               TextWrapping="Wrap"
+                               FontSize="13"
+                               LineHeight="22"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               Visibility="Collapsed" />
+
+                    <!-- 状态行：链接打不开、锚点找不到这类提示 -->
+                    <TextBlock x:Name="StatusText"
+                               Grid.Row="3"
+                               Margin="20,6,20,10"
+                               TextWrapping="Wrap"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               Visibility="Collapsed" />
+                </Grid>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>
