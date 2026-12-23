@@ -12,7 +12,7 @@ public static class AppInfo
     public static string Version =>
         $"{AssemblyVersion.Major}.{AssemblyVersion.Minor}.{Math.Max(AssemblyVersion.Build, 0)}";
 
-    /// <summary>界面展示的版本号，例如 v3.3.10（与程序集/ csproj 的 Version 一致，能区分补丁号）。</summary>
+    /// <summary>界面展示的版本号，例如 v3.3.11（与程序集/ csproj 的 Version 一致，能区分补丁号）。</summary>
     public static string DisplayVersion => $"v{Version}";
 }
 

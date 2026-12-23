@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](#3-硬件)
 [![.NET](https://img.shields.io/badge/.NET-9-512BD4.svg)](#6-从源码构建)
-[![Release](https://img.shields.io/badge/release-v3.3.10-brightgreen.svg)](https://github.com/AmadeusMakiseKurisu/CoolerMonitor/releases)
+[![Release](https://img.shields.io/badge/release-v3.3.11-brightgreen.svg)](https://github.com/AmadeusMakiseKurisu/CoolerMonitor/releases)
 
 **这个项目是 B 站 DIY 方案的软件部分**：视频 [《笔记本目前最有效的散热器【压风式】》](https://www.bilibili.com/video/BV1Lr421M7u2)（UP 主 [究物研社](https://space.bilibili.com/376404862)）· 专栏 [《DIY压风式散热器组装说明》](https://www.bilibili.com/read/cv36613704)。
 **只有专栏里带 ESP32 调速模块的两款（亚克力自动调速款、3D 打印自动调速款）用得上本仓库**；另外三款是手动调压，没有 ESP32，不需要任何程序。外壳、材料、焊接和接线请看视频和专栏，本仓库只负责软件。
@@ -16,7 +16,7 @@
   <img width="780" alt="监控页：温度卡片、蓝牙连接状态、模式与风速条" src="docs/images/monitor-connected.png">
 </p>
 
-当前版本：电脑端 `v3.3.10`、固件 `v3.3.5`，两端走协议 v4，**必须配套使用**。每个版本改了什么见 [发布记录](docs/发布记录.md)。
+当前版本：电脑端 `v3.3.11`、固件 `v3.3.5`，两端走协议 v4，**必须配套使用**。每个版本改了什么见 [发布记录](docs/发布记录.md)。
 
 ## 目录
 
@@ -174,8 +174,8 @@ Flash 分区（默认 4 MB 方案）：
 ### 4.5 电脑端
 
 1. 从 [Releases](https://github.com/AmadeusMakiseKurisu/CoolerMonitor/releases) 下载 `CoolerMonitor.exe`。**Release 只提供自包含单文件版本**（约 76 MB，已打包运行时），不用安装、不用装 .NET，放在任意目录双击运行。程序没有数字签名，第一次运行 Windows 可能弹「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」。
-2. 程序启动后会自动扫描串口并连接。连上后主卡片右上角的徽标显示 **已同步**，OLED 上出现电脑推来的 CPU / GPU 温度。
-3. 没有自动连上：按 4.3 在主卡片的下拉框里手动选择，点「连接」。
+2. 程序启动后会自动扫描串口并连接（由「设置」页运行偏好里的 **启动时自动连接散热器** 控制，默认开启）。连上后主卡片右上角的徽标显示 **已同步**，OLED 上出现电脑推来的 CPU / GPU 温度。
+3. 没有自动连上：顶部连接说明写着「自动连接已关闭」的，到「设置」页打开 **启动时自动连接散热器**；其余情况按 4.3 在主卡片的下拉框里手动选择，点「连接」。
 4. 需要开机自启的，在程序内的「开机启动配置」页设置，有「插电计划任务」和「普通自启开关」两种方式。
 
 首次使用：点窗口右上角的 **？** 或按 **F1** 打开内置使用说明，它会自动定位到当前页面对应的章节；同一份内容也可以直接读 [`docs/使用指南.md`](docs/使用指南.md)。
@@ -223,7 +223,7 @@ Flash 分区（默认 4 MB 方案）：
 
 | 标签 | 含义 |
 |---|---|
-| `v3.0.0` – `v3.3.10` | 电脑端历史版本（附注标签） |
+| `v3.0.0` – `v3.3.11` | 电脑端历史版本（附注标签） |
 | `fw-v3.0.0` – `fw-v3.3.5` | 固件历史版本（附注标签；合并时由 `vX.Y.Z` 改名加 `fw-` 前缀） |
 
 此后的版本标签统一用 `vX.Y.Z`，表示仓库整体在该版本的状态。只有一端改动时另一端版本号不变，发布记录里会注明。
@@ -371,6 +371,7 @@ dotnet run --project tests/schedule-selftest -c Release
 |---|---|
 | 徽标停在「检测中 / 等待握手」，日志出现「握手超时」 | 两种可能：散热器里不是本仓库固件（专栏原版程序不应答握手），按 4.2 刷固件；固件没问题，就是蓝牙建链后的首包丢了，断开再重连一次 |
 | 徽标显示「固件过旧」 | 固件协议版本不在 v3–v4，按 4.2 重新刷写 |
+| 启动后停在「未连接」，连接说明写着「自动连接已关闭」 | 「设置」页运行偏好里的 **启动时自动连接散热器** 被关了，打开即可。v3.3.11 之前的版本没有这个开关，只能手动把 `%AppData%\CoolerMonitor\config.json` 里的 `AutoConnectOnStart` 改成 `true` |
 | 提示「未找到目标散热器端口」 | 蓝牙是否配对、设备是否上电、「设备管理器 → 端口」里有没有它的 COM 口（见 4.3） |
 | 自动连到了别的设备 | 在下拉框里手动选名字带「压风式散热器」的 COM 口，再点「连接」 |
 | 没有温度，状态栏提示 AIDA64 | AIDA64 是否运行、共享内存或注册表输出是否开启（见 4.4） |

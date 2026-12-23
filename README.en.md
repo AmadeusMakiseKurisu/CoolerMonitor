@@ -7,7 +7,7 @@ English · [中文](README.md)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](#3-hardware)
 [![.NET](https://img.shields.io/badge/.NET-9-512BD4.svg)](#6-building-from-source)
-[![Release](https://img.shields.io/badge/release-v3.3.10-brightgreen.svg)](https://github.com/AmadeusMakiseKurisu/CoolerMonitor/releases)
+[![Release](https://img.shields.io/badge/release-v3.3.11-brightgreen.svg)](https://github.com/AmadeusMakiseKurisu/CoolerMonitor/releases)
 
 **This project is the software half of a Bilibili DIY build**: video [《笔记本目前最有效的散热器【压风式】》](https://www.bilibili.com/video/BV1Lr421M7u2) (in Chinese; creator [究物研社](https://space.bilibili.com/376404862)) · article [《DIY压风式散热器组装说明》](https://www.bilibili.com/read/cv36613704) (in Chinese).
 **Only the two builds in the article that include an ESP32 speed-control module (the acrylic auto-speed build and the 3D-printed auto-speed build) need this repository**; the other three use manual voltage control, have no ESP32, and need no software at all. For the case, materials, soldering, and wiring, see the video and the article — this repository only covers the software.
@@ -16,7 +16,7 @@ English · [中文](README.md)
   <img width="780" alt="Monitor page: temperature cards, Bluetooth connection status, mode and fan speed bar" src="docs/images/monitor-connected.png">
 </p>
 
-Current version: PC app `v3.3.10`, firmware `v3.3.5`; both speak protocol v4 and **must be used together**. For what changed in each release see the [release notes](docs/发布记录.md) (in Chinese).
+Current version: PC app `v3.3.11`, firmware `v3.3.5`; both speak protocol v4 and **must be used together**. For what changed in each release see the [release notes](docs/发布记录.md) (in Chinese).
 
 ## Table of Contents
 
@@ -174,8 +174,8 @@ Back in the app, the 「监控」 (Monitor) page shows CPU / GPU temperatures on
 ### 4.5 PC App
 
 1. Download `CoolerMonitor.exe` from [Releases](https://github.com/AmadeusMakiseKurisu/CoolerMonitor/releases). **Releases only offer the self-contained single-file build** (about 76 MB, runtime bundled in) — no install and no .NET required; put it in any folder and double-click. The binary is not code-signed, so the first run may trigger 「Windows 已保护你的电脑」 (Windows protected your PC); click 「更多信息 → 仍要运行」 (More info → Run anyway).
-2. On launch the app scans serial ports and connects automatically. Once connected, the badge at the top-right of the main card reads **已同步** (Synced), and the OLED shows the CPU / GPU temperatures pushed from the PC.
-3. If it does not connect: select the port manually as described in 4.3 and click 「连接」 (Connect).
+2. On launch the app scans serial ports and connects automatically (controlled by 「启动时自动连接散热器」 (auto-connect to the cooler on launch) under Runtime preferences on the 「设置」 (Settings) page; on by default). Once connected, the badge at the top-right of the main card reads **已同步** (Synced), and the OLED shows the CPU / GPU temperatures pushed from the PC.
+3. If it does not connect: when the connection line reads 「自动连接已关闭」 (Auto-connect is off), turn on 「启动时自动连接散热器」 on the 「设置」 (Settings) page; otherwise select the port manually as described in 4.3 and click 「连接」 (Connect).
 4. To start with Windows, use the in-app 「开机启动配置」 (Startup configuration) page, which offers 「插电计划任务」 (scheduled task on AC power) and 「普通自启开关」 (plain auto-start toggle).
 
 First use: click **？** in the top-right corner of the window or press **F1** to open the built-in help; it jumps straight to the chapter for the current page. The same content can also be read directly in [`docs/使用指南.md`](docs/使用指南.md) (in Chinese).
@@ -223,7 +223,7 @@ Before 2026-12-10 the PC app and the firmware lived in two separate repositories
 
 | Tag | Meaning |
 |---|---|
-| `v3.0.0` – `v3.3.10` | PC app history (annotated tags) |
+| `v3.0.0` – `v3.3.11` | PC app history (annotated tags) |
 | `fw-v3.0.0` – `fw-v3.3.5` | Firmware history (annotated tags; renamed from `vX.Y.Z` with an `fw-` prefix when the histories were merged) |
 
 From then on, release tags use `vX.Y.Z` and denote the state of the whole repository at that version. When only one side changes, the other side keeps its version number, as noted in the release notes.
@@ -371,6 +371,7 @@ Only want to change curves: look at `Models/FanCurve.cs`, `Controls/FanCurveEdit
 |---|---|
 | The badge stays at 「检测中 / 等待握手」 (Detecting / Waiting for handshake) and the log shows 「握手超时」 (Handshake timed out) | Two possibilities: the cooler is not running this repository's firmware (the article's original sketch does not answer the handshake) — flash per 4.2; or the firmware is fine and the first packet after the Bluetooth link came up was lost — disconnect and reconnect once |
 | The badge shows 「固件过旧」 (Firmware too old) | The firmware protocol version is outside v3–v4; reflash per 4.2 |
+| After launch it stays at 「未连接」 (Not connected) and the connection line reads 「自动连接已关闭」 (Auto-connect is off) | 「启动时自动连接散热器」 (auto-connect on launch) under Runtime preferences on the 「设置」 (Settings) page is turned off — turn it on. Versions before v3.3.11 have no such switch; there the only way is to set `AutoConnectOnStart` to `true` by hand in `%AppData%\CoolerMonitor\config.json` |
 | 「未找到目标散热器端口」 (Target cooler port not found) | Is Bluetooth paired, is the device powered, and does 「设备管理器 → 端口」 (Device Manager → Ports) list its COM port (see 4.3) |
 | It auto-connected to another device | Select the COM port whose name contains 「压风式散热器」 in the dropdown, then click 「连接」 (Connect) |
 | No temperatures, and the status bar mentions AIDA64 | Is AIDA64 running, and are shared memory or registry output enabled (see 4.4) |

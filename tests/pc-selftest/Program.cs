@@ -24,6 +24,7 @@ using CoolerMonitor.Transport;
 // v3.3.8 使用说明抽屉：纯逻辑部分追加内嵌指南、页面→章节映射、图片解析入口、问号按钮与 F1 注册的断言；
 // gui 部分追加监控页未连接整窗截图、问号按钮 / F1 / Esc 的真实行为，以及浅色、深色主题下
 // 抽屉打开的整窗截图（都写在 bin 下的 shots/ 目录）。
+// v3.3.11 设置页「启动时自动连接散热器」开关：gui 部分追加开关与配置一致的只读断言，以及跳过自动连接时日志留痕的断言。
 
 int failures = 0;
 
@@ -130,8 +131,8 @@ Check("GearProfile 的 IsActiveBase/IsScheduleTarget 不写进 JSON",
     !gearJson.Contains("IsScheduleTarget", StringComparison.Ordinal));
 
 // 版本：界面短版本必须带补丁号，能区分 3.3.8/3.3.9/3.3.8
-Check("AppInfo.Version == 3.3.10", AppInfo.Version == "3.3.10", AppInfo.Version);
-Check("AppInfo.DisplayVersion == v3.3.10", AppInfo.DisplayVersion == "v3.3.10", AppInfo.DisplayVersion);
+Check("AppInfo.Version == 3.3.11", AppInfo.Version == "3.3.11", AppInfo.Version);
+Check("AppInfo.DisplayVersion == v3.3.11", AppInfo.DisplayVersion == "v3.3.11", AppInfo.DisplayVersion);
 
 // 8. 时间表 21.4 #3/#4 的候选集合语义（EvaluateScheduleAsync 依赖 GetRawActive 判“当前时段”）
 static ScheduleEntry NewEntry(string start, string end)
@@ -801,6 +802,13 @@ internal static class GuiSmoke
                     $"HeaderStatusText={headerStatus.Text}；{statusDetail.Text}");
                 RenderTargetBitmap monitorShot = SaveShot(window, Path.Combine(OutDir, "monitor-unconnected.png"));
 
+                // v3.3.11：没自动连的原因要留在日志里（日志列表是格式化好的字符串）。本窗口用 skipAutoConnect 创建，
+                // 走的是“跳过自动连接”这条分支
+                var startupLogs = (window.FindName("PageLogListBox") as ListBox)?.Items.OfType<string>().ToList() ?? [];
+                Check("跳过自动连接时日志写明原因",
+                    startupLogs.Any(line => line.Contains("跳过自动连接", StringComparison.Ordinal)),
+                    startupLogs.Count == 0 ? "日志页没有条目" : startupLogs[^1]);
+
                 // 问号按钮：可见、提示文字正确、图标真的画出来了
                 Color titleBarBackground = Sample(
                     monitorShot,
@@ -999,6 +1007,17 @@ internal static class GuiSmoke
                 Press(window, Key.Escape);
                 Check("Esc 收起截图用的抽屉", WaitForSlideOut(drawer), SlideState(drawer));
                 ApplyTheme(window, originalTheme, dark: true);
+
+                // v3.3.11：设置页「启动时自动连接散热器」开关跟着配置走。只读检查，不去切换它：
+                // OptionToggle_Changed 会 SettingsStore.Save，改写用户的 config.json
+                NavigateTo(window, "Settings");
+                window.UpdateLayout();
+                DoEvents();
+                var autoConnectBox = window.FindName("AutoConnectCheckBox") as CheckBox;
+                Check("设置页有「启动时自动连接散热器」开关", autoConnectBox is not null);
+                Check("「启动时自动连接散热器」开关状态与配置 AutoConnectOnStart 一致",
+                    autoConnectBox?.IsChecked == settings.AutoConnectOnStart,
+                    $"IsChecked={autoConnectBox?.IsChecked?.ToString() ?? "null"}；AutoConnectOnStart={settings.AutoConnectOnStart}");
 
                 NavigateTo(window, "Curve");
                 window.UpdateLayout();

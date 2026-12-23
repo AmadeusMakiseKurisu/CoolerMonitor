@@ -2785,7 +2785,7 @@
 
                                                 <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,0,0,10" />
 
-                                                <!-- 运行偏好开关（2 列，按行排） -->
+                                                <!-- 运行偏好开关（2 列，按行排；每行一对同类开关：连接、启动与关闭、显示、设备 OLED） -->
                                                 <Grid Margin="0,0,0,10">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*" />
@@ -2797,17 +2797,27 @@
                                                 <RowDefinition Height="Auto" />
                                                 <RowDefinition Height="10" />
                                                 <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="10" />
+                                                <RowDefinition Height="Auto" />
                                             </Grid.RowDefinitions>
 
-                                            <CheckBox x:Name="AutoReconnectCheckBox"
+                                            <CheckBox x:Name="AutoConnectCheckBox"
                                                       Grid.Row="0" Grid.Column="0"
+                                                      Style="{StaticResource FluentToggleStyle}"
+                                                      Content="启动时自动连接散热器"
+                                                      ToolTip="开启后程序一启动就自动连接上次用过的散热器串口；&#x0a;关闭后启动完成停在未连接，顶部连接说明会写「自动连接已关闭」，需要在监控页手动点「连接」。"
+                                                      Checked="OptionToggle_Changed"
+                                                      Unchecked="OptionToggle_Changed" />
+
+                                            <CheckBox x:Name="AutoReconnectCheckBox"
+                                                      Grid.Row="0" Grid.Column="1"
                                                       Style="{StaticResource FluentToggleStyle}"
                                                       Content="断线静默自动重连"
                                                       Checked="OptionToggle_Changed"
                                                       Unchecked="OptionToggle_Changed" />
 
                                             <CheckBox x:Name="MinimizeToTrayOnCloseCheckBox"
-                                                      Grid.Row="0" Grid.Column="1"
+                                                      Grid.Row="2" Grid.Column="1"
                                                       Style="{StaticResource FluentToggleStyle}"
                                                       Content="关闭时最小化到托盘"
                                                       ToolTip="开启时点击右上角 × 会最小化到系统托盘继续后台运行；&#x0a;关闭时点击 × 将直接彻底退出程序。"
@@ -2823,7 +2833,7 @@
                                                       Unchecked="OptionToggle_Changed" />
 
                                             <CheckBox x:Name="TrayTempIconCheckBox"
-                                                      Grid.Row="2" Grid.Column="1"
+                                                      Grid.Row="4" Grid.Column="0"
                                                       Style="{StaticResource FluentToggleStyle}"
                                                       Content="托盘显示实时风速"
                                                       ToolTip="开启时已连接且推送中会在托盘图标里画风速百分比（≥80% 红、≥50% 琥珀、其余青）；&#x0a;关闭或未连接/暂停时显示默认图标（已连接未画数字时带绿点）。键名 ShowTempInTray 保持不变。"
@@ -2831,14 +2841,14 @@
                                                       Unchecked="OptionToggle_Changed" />
 
                                             <CheckBox x:Name="SmartSpeedAnimationCheckBox"
-                                                      Grid.Row="4" Grid.Column="0"
+                                                      Grid.Row="4" Grid.Column="1"
                                                       Style="{StaticResource FluentToggleStyle}"
                                                       Content="风速条动效"
                                                       ToolTip="控制预设风速条的流动渐变和智能风速条的动效；&#x0a;关闭后两条都停在静止画面上，窗口最小化或收在托盘时自动暂停。"
                                                       Checked="OptionToggle_Changed"
                                                       Unchecked="OptionToggle_Changed" />
 
-                                            <StackPanel Grid.Row="4" Grid.Column="1">
+                                            <StackPanel Grid.Row="6" Grid.Column="0">
                                                 <CheckBox x:Name="OledDisplayCheckBox"
                                                           Style="{StaticResource FluentToggleStyle}"
                                                           Content="设备 OLED 显示"

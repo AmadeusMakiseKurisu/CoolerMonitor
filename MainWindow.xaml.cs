@@ -816,6 +816,7 @@ public partial class MainWindow : Window
         SelectComboByTag(DataSourceComboBox, _settings.DataSource.ToString());
         SelectComboByTag(IntervalComboBox, _settings.RefreshIntervalSeconds.ToString());
 
+        AutoConnectCheckBox.IsChecked = _settings.AutoConnectOnStart;
         AutoReconnectCheckBox.IsChecked = _settings.AutoReconnect;
         MinimizeToTrayOnCloseCheckBox.IsChecked = _settings.MinimizeToTrayOnClose;
         StartMinimizedCheckBox.IsChecked = _settings.StartMinimized;
@@ -969,12 +970,20 @@ public partial class MainWindow : Window
             }
             else
             {
+                AppendLog(LogLevel.Warning, "没有找到可连接的散热器串口，已跳过自动连接：请确认散热器已配对、已上电，再手动选择端口点击连接");
                 UpdateConnectionUi(ConnectionState.Disconnected, "未找到目标散热器端口，请手动选择后点击连接");
             }
         }
         else
         {
-            UpdateConnectionUi(ConnectionState.Disconnected, "已就绪，点击「连接」开始同步温度");
+            // 没连的原因要留痕：开关关闭时顶部连接说明和日志都写明，不能只留一句“已就绪”让人猜（v3.3.11）
+            bool disabledBySetting = !_skipAutoConnect;
+            AppendLog(LogLevel.Info, disabledBySetting
+                ? "自动连接已在设置里关闭（启动时自动连接散热器）：需要连接时点击「连接」"
+                : "本次启动按命令行参数或开机启动配置模式跳过自动连接：需要连接时点击「连接」");
+            UpdateConnectionUi(ConnectionState.Disconnected, disabledBySetting
+                ? "自动连接已关闭，点击「连接」开始同步温度"
+                : "已就绪，点击「连接」开始同步温度");
         }
 
         _ = RunMonitorLoopAsync(_appCts.Token);
@@ -11221,6 +11230,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _settings.AutoConnectOnStart = AutoConnectCheckBox.IsChecked == true;
         _settings.AutoReconnect = AutoReconnectCheckBox.IsChecked == true;
         _settings.MinimizeToTrayOnClose = MinimizeToTrayOnCloseCheckBox.IsChecked == true;
         _settings.StartMinimized = StartMinimizedCheckBox.IsChecked == true;
